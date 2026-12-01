@@ -28,6 +28,8 @@ if [ -e '.github/workflows/Build_??410 imm.yml' ]; then
 fi
 
 require_text 'Apply UFI003 WCN36xx scan band fix'
+require_text 'CONFIG_PACKAGE_libffi=y'
+require_text 'test -f package/libs/libffi/Makefile'
 require_text 'Verify compiled UFI003 WCN36xx source'
 require_text 'scripts/apply_ufi003_wcn36xx_fix.sh'
 require_text '--prepared-source'

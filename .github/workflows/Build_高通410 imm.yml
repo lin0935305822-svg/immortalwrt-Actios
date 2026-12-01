@@ -326,8 +326,7 @@ jobs:
       id: config
       run: |
         cd openwrt
-        if [ "${{ inputs.ramoops_diag }}" = "true" ]; then
-          sed -i 's/^# CONFIG_PACKAGE_libffi is not set$/CONFIG_PACKAGE_libffi=y/' .config
+        if [ "${{ inputs.profile }}" = "ufi003" ]; then
           grep -Fx 'CONFIG_PACKAGE_libffi=y' .config
         fi
         make defconfig
@@ -344,10 +343,8 @@ jobs:
         grep -Fx 'CONFIG_PACKAGE_bluez-utils=y' .config
         grep -Fx 'CONFIG_PACKAGE_bluez-libs=y' .config
         grep -Fx 'CONFIG_PACKAGE_dbus=y' .config
-        if [ "${{ inputs.ramoops_diag }}" = "true" ]; then
-          test -f package/libs/libffi/Makefile
-          grep -Fx 'CONFIG_PACKAGE_libffi=y' .config
-        fi
+        test -f package/libs/libffi/Makefile
+        grep -Fx 'CONFIG_PACKAGE_libffi=y' .config
         grep -Fx 'CONFIG_PACKAGE_uhttpd=y' .config
         grep -Fx 'CONFIG_PACKAGE_libuhttpd-openssl=y' .config
         grep -Fx 'CONFIG_PACKAGE_openssl-util=y' .config
