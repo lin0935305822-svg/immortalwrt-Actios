@@ -216,8 +216,8 @@ jobs:
     - name: Update feeds
       run: cd openwrt && ./scripts/feeds update -a
 
-    - name: Restore libffi for locked UFI003 diagnostic build
-      if: inputs.ramoops_diag
+    - name: Restore libffi for locked UFI003 builds
+      if: inputs.profile == 'ufi003'
       run: |
         set -eu
         # immortalwrt/packages removed libffi on 2026-10-19 for a newer core.

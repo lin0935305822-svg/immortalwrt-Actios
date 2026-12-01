@@ -44,6 +44,11 @@ require_text 'sourceCommit'
 require_text 'workflowRunUrl'
 require_text 'FLASH_PACKAGE_SHA256'
 
+require_text 'Restore libffi for locked UFI003 builds'
+require_text "if: inputs.profile == 'ufi003'"
+require_text 'diagnostics/libffi-3.4.7/Makefile'
+require_text 'openwrt/package/libs/libffi/Makefile'
+
 for script in \
     './scripts/verify_ufi003_workflow_policy.sh .' \
     './scripts/test_ufi003_taskset_image.py' \
