@@ -82,9 +82,6 @@ wifi_state() { ubus call network.interface.wifi_sta status 2>/dev/null | grep -q
 # the DLC to the broker.  That is an established link, not a disconnect.
 rfcomm_state() { rfcomm -a 2>/dev/null | grep -Eq 'rfcomm0:.*(connected|clean)' && printf connected || printf disconnected; }
 status_reply() { printf '{"ok":true,"sessionId":"%s","wifiSta":"%s","rfcomm0":"%s"}' "$1" "$(wifi_state)" "$(rfcomm_state)"; }
-platform_frame_reply() {
-    printf '{"protocol":"obdclaw.runner-ui.v1","sessionId":"%s","nativeFrameId":"platform-status","sequence":%s,"shareSeq":%s,"shareType":0,"layout":"MSG","title":"410 Platform Link","rows":[{"Wi-Fi STA":"%s","VCI RFCOMM":"%s","Vehicle diagnostics":"Waiting for Runner UI"}],"controls":[{"id":"refresh","label":"Refresh link state","nativeSelection":1},{"id":"cancel","label":"End local session","nativeSelection":0}]}' "$1" "$2" "$2" "$(wifi_state)" "$(rfcomm_state)"
-}
 
 release_session_lock() {
     if [ -n "$lock_dir" ]; then
@@ -180,6 +177,12 @@ if [ "$action" = OPEN_SESSION ]; then
     session_file="$SESSION_DIR/$session_id"
     expires_at=$((now + 300)); sequence=0; frame_id=""; frame_share_seq=0
     frame_share_type=0; frame_native_type=""; frame_hash=""; frame_replied=1
+    # A previous Runner may have left its last UI_INIT on disk. A new phone
+    # session may only receive a frame whose content changes after OPEN_SESSION.
+    if [ -s "$NATIVE_FRAME_FILE" ]; then
+        frame_hash="$(sha256sum "$NATIVE_FRAME_FILE" | awk '{print $1}')"
+        valid_hash "$frame_hash" || reply '{"ok":false,"error":"native-frame-unavailable"}'
+    fi
     ( set -C; write_session ) 2>/dev/null || reply '{"ok":false,"error":"session-unavailable"}'
     printf '%s\n' "$session_id" >"$MOBILE_RESOURCE_DIR/active-session.tmp.$$" &&
         chmod 0600 "$MOBILE_RESOURCE_DIR/active-session.tmp.$$" &&
@@ -220,12 +223,8 @@ case "$action" in
             native_response="$(sed "s/\"seq\":[0-9][0-9]*/\"seq\":$sequence/" "$NATIVE_FRAME_FILE")"
             reply "$native_response"
         fi
-        [ "$frame_id" = platform-status ] && reply 'null'
-        sequence=$((sequence + 1))
-        frame_id=platform-status; frame_share_seq="$sequence"; frame_share_type=0
-        frame_native_type=PLATFORM_STATUS; frame_hash=""; frame_replied=0
-        write_session
-        reply "$(platform_frame_reply "$session_id" "$sequence")"
+        # Only the original library/Runner may create a diagnostic UI frame.
+        reply 'null'
         ;;
     UI_SELECT)
         native_frame_id="${body#*nativeFrameId=}"; native_frame_id="${native_frame_id%%&*}"; native_frame_id="$(url_decode "$native_frame_id")"
@@ -237,30 +236,23 @@ case "$action" in
         [ "$frame_replied" = 0 ] || reply '{"ok":false,"error":"frame-already-replied"}'
         [ "$native_frame_id" = "$frame_id" ] && [ "$share_seq" = "$frame_share_seq" ] &&
             [ "$share_type" = "$frame_share_type" ] || reply '{"ok":false,"error":"stale-frame"}'
-        if [ "$frame_id" != platform-status ]; then
-            delivered_id="$frame_id"; delivered_seq="$frame_share_seq"; delivered_type="$frame_share_type"
-            delivered_native_type="$frame_native_type"; delivered_hash="$frame_hash"
-            capture_native_frame && [ "$frame_id" = "$delivered_id" ] &&
-                [ "$frame_share_seq" = "$delivered_seq" ] && [ "$frame_share_type" = "$delivered_type" ] &&
-                [ "$frame_native_type" = "$delivered_native_type" ] && [ "$frame_hash" = "$delivered_hash" ] ||
-                reply '{"ok":false,"error":"stale-frame"}'
-            grep -Eq "\"(nativeSelection|mask|key)\":$selection([^0-9]|$)" "$NATIVE_FRAME_FILE" 2>/dev/null ||
-                reply '{"ok":false,"error":"undeclared-control"}'
-            reply_tmp="${NATIVE_REPLY_FILE}.tmp.$$"
-            printf '{"cmd":"NATIVE_SHARE_REPLY","nativeSelection":%s,"shareSeq":%s,"shareType":"%s","nativeFrameId":"%s"}' \
-                "$selection" "$delivered_seq" "$delivered_native_type" "$delivered_id" >"$reply_tmp"
-            chmod 0600 "$reply_tmp" && mv "$reply_tmp" "$NATIVE_REPLY_FILE" || {
-                rm -f "$reply_tmp"
-                reply '{"ok":false,"error":"local-410-unavailable"}'
-            }
-            frame_id="$delivered_id"; frame_share_seq="$delivered_seq"; frame_share_type="$delivered_type"
-            frame_native_type="$delivered_native_type"; frame_hash="$delivered_hash"; frame_replied=1
-            write_session
-            reply '{"ok":true}'
-        fi
-        [ "$selection" = 0 ] || [ "$selection" = 1 ] || reply '{"ok":false,"error":"undeclared-control"}'
-        frame_replied=1
-        if [ "$selection" = 0 ]; then rm -f "$session_file"; reply '{"ok":true,"cancelled":true}'; fi
+        delivered_id="$frame_id"; delivered_seq="$frame_share_seq"; delivered_type="$frame_share_type"
+        delivered_native_type="$frame_native_type"; delivered_hash="$frame_hash"
+        capture_native_frame && [ "$frame_id" = "$delivered_id" ] &&
+            [ "$frame_share_seq" = "$delivered_seq" ] && [ "$frame_share_type" = "$delivered_type" ] &&
+            [ "$frame_native_type" = "$delivered_native_type" ] && [ "$frame_hash" = "$delivered_hash" ] ||
+            reply '{"ok":false,"error":"stale-frame"}'
+        grep -Eq "\"(nativeSelection|mask|key)\":$selection([^0-9]|$)" "$NATIVE_FRAME_FILE" 2>/dev/null ||
+            reply '{"ok":false,"error":"undeclared-control"}'
+        reply_tmp="${NATIVE_REPLY_FILE}.tmp.$$"
+        printf '{"cmd":"NATIVE_SHARE_REPLY","nativeSelection":%s,"shareSeq":%s,"shareType":"%s","nativeFrameId":"%s"}' \
+            "$selection" "$delivered_seq" "$delivered_native_type" "$delivered_id" >"$reply_tmp"
+        chmod 0600 "$reply_tmp" && mv "$reply_tmp" "$NATIVE_REPLY_FILE" || {
+            rm -f "$reply_tmp"
+            reply '{"ok":false,"error":"local-410-unavailable"}'
+        }
+        frame_id="$delivered_id"; frame_share_seq="$delivered_seq"; frame_share_type="$delivered_type"
+        frame_native_type="$delivered_native_type"; frame_hash="$delivered_hash"; frame_replied=1
         write_session
         reply '{"ok":true}'
         ;;

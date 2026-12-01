@@ -147,7 +147,12 @@ grep -Fq 'unsupported-action' files/www/cgi-bin/obdclaw-control.cgi
 grep -Fq 'deviceId=*' files/www/cgi-bin/obdclaw-runner.cgi
 grep -Fq 'wrong-device' files/www/cgi-bin/obdclaw-runner.cgi
 grep -Fq "tr -d '-' </proc/sys/kernel/random/uuid" files/www/cgi-bin/obdclaw-runner.cgi
-grep -Fq 'obdclaw.runner-ui.v1' files/www/cgi-bin/obdclaw-runner.cgi
+grep -Fq 'capture_native_frame' files/www/cgi-bin/obdclaw-runner.cgi
+grep -Fq "reply 'null'" files/www/cgi-bin/obdclaw-runner.cgi
+if grep -Fq 'platform-status' files/www/cgi-bin/obdclaw-runner.cgi; then
+    echo 'Runner CGI must not synthesize a diagnostic UI frame' >&2
+    exit 1
+fi
 grep -Fq 'undeclared-control' files/www/cgi-bin/obdclaw-runner.cgi
 grep -Fq 'stale-frame' files/www/cgi-bin/obdclaw-runner.cgi
 grep -Fq '"clockUnix"' files/www/cgi-bin/obdclaw-device-identity.cgi
