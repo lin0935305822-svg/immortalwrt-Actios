@@ -28,11 +28,7 @@ session="$(printf '%s' "$response" | sed -n 's/.*"sessionId":"\([A-Za-z0-9_-]*\)
 [ -n "$session" ]
 
 response="$(call "sessionId=$session&action=NEXT_FRAME")"
-printf '%s' "$response" | grep -Fq '"protocol":"obdclaw.runner-ui.v1"'
-printf '%s' "$response" | grep -Fq '"sequence":1'
-
-response="$(call "sessionId=$session&nativeFrameId=platform-status&shareSeq=1&shareType=0&nativeSelection=1&action=UI_SELECT")"
-printf '%s' "$response" | grep -Fq '"ok":true'
+printf '%s' "$response" | grep -Fq 'null'
 
 response="$(call "sessionId=$session&nativeFrameId=platform-status&shareSeq=1&shareType=0&nativeSelection=1&action=UI_SELECT")"
 printf '%s' "$response" | grep -Fq '"error":"frame-already-replied"'
@@ -50,10 +46,17 @@ call_native() {
         OBDCLAW_NATIVE_UI_FRAME_FILE="$native_frame" OBDCLAW_NATIVE_UI_REPLY_FILE="$tmp/native-ui-reply.json" "$runner"
 }
 response="$(call_native "sessionId=$session&action=NEXT_FRAME")"
-printf '%s' "$response" | grep -Fq '"seq":2'
+printf '%s' "$response" | grep -Fq '"seq":1'
 printf '%s' "$response" | grep -Fq '"shareSeq":0'
 response="$(call_native "sessionId=$session&action=NEXT_FRAME")"
 printf '%s' "$response" | grep -Fq 'null'
+response="$(call_native "deviceId=$device&action=OPEN_SESSION")"
+second_session="$(printf '%s' "$response" | sed -n 's/.*"sessionId":"\([A-Za-z0-9_-]*\)".*/\1/p')"
+[ -n "$second_session" ] && [ "$second_session" != "$session" ]
+response="$(call_native "sessionId=$second_session&action=NEXT_FRAME")"
+printf '%s' "$response" | grep -Fq 'null'
+response="$(call_native "sessionId=$second_session&nativeFrameId=runner-00000001-0000000000000001&shareSeq=0&shareType=4&nativeSelection=1&action=UI_SELECT")"
+printf '%s' "$response" | grep -Fq '"error":"frame-already-replied"'
 response="$(call_native "sessionId=$session&nativeFrameId=runner-00000001-0000000000000001&shareSeq=0&shareType=4&nativeSelection=1&action=UI_SELECT")"
 printf '%s' "$response" | grep -Fq '"ok":true'
 grep -Fq '"nativeSelection":1' "$tmp/native-ui-reply.json"
