@@ -64,7 +64,7 @@ grep -Fq '"nativeSelection":1' "$tmp/native-ui-reply.json"
 response="$(call "deviceId=wrong-device&action=OPEN_SESSION")"
 printf '%s' "$response" | grep -Fq '"error":"wrong-device"'
 
-printf '#!/bin/sh\nprintf "1700000301\\n"\n' >"$clock"
+printf '#!/bin/sh\nprintf "1700001801\\n"\n' >"$clock"
 response="$(call "sessionId=$session&action=STATUS")"
 printf '%s' "$response" | grep -Fq '"error":"session-expired"'
 

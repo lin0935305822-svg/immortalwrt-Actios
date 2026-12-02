@@ -1,0 +1,4 @@
+# UI helpers and release scripts must remain LF in Windows/Linux checkouts.
+*.cgi text eol=lf
+*.awk text eol=lf
+*.sh text eol=lf

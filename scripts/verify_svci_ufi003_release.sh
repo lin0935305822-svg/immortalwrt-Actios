@@ -75,6 +75,8 @@ require_file files/usr/bin/obdclaw_runner_authority_install.sh
 require_file files/www/cgi-bin/obdclaw-device-identity.cgi
 require_file files/www/cgi-bin/obdclaw-control.cgi
 require_file files/www/cgi-bin/obdclaw-runner.cgi
+require_file files/www/cgi-bin/obdclaw-ui-contract.sh
+require_file files/www/cgi-bin/obdclaw-ui-json.awk
 require_file files/etc/config/uhttpd
 require_file files/etc/config/wireless
 require_file files/etc/config/network
@@ -153,7 +155,12 @@ if grep -Fq 'platform-status' files/www/cgi-bin/obdclaw-runner.cgi; then
     echo 'Runner CGI must not synthesize a diagnostic UI frame' >&2
     exit 1
 fi
-grep -Fq 'undeclared-control' files/www/cgi-bin/obdclaw-runner.cgi
+grep -Fq 'obdclaw-ui-json.awk' files/www/cgi-bin/obdclaw-runner.cgi
+grep -Fq 'undeclared-control' files/www/cgi-bin/obdclaw-ui-json.awk
+grep -Fq 'disabled-control' files/www/cgi-bin/obdclaw-ui-json.awk
+grep -Fq 'native-type-mismatch' files/www/cgi-bin/obdclaw-runner.cgi
+grep -Fq 'native-frame-too-large' files/www/cgi-bin/obdclaw-runner.cgi
+grep -Fq 'UI_MAX_FRAME_BYTES=131072' files/www/cgi-bin/obdclaw-ui-contract.sh
 grep -Fq 'stale-frame' files/www/cgi-bin/obdclaw-runner.cgi
 grep -Fq '"clockUnix"' files/www/cgi-bin/obdclaw-device-identity.cgi
 grep -Fq 'authority key must be Ed25519' files/usr/bin/obdclaw_runner_authority_install.sh
