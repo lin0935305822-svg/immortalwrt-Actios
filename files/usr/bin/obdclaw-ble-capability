@@ -1,0 +1,35 @@
+#!/usr/bin/python3
+"""Read-only BlueZ capability evidence. Does not register services or change radio state."""
+import asyncio
+import json
+import sys
+from dbus_fast import BusType, Message, MessageType
+from dbus_fast.aio import MessageBus
+
+async def main():
+    bus = await MessageBus(bus_type=BusType.SYSTEM).connect()
+    try:
+        reply = await bus.call(Message(destination='org.bluez', path='/',
+            interface='org.freedesktop.DBus.ObjectManager', member='GetManagedObjects'))
+        if reply.message_type == MessageType.ERROR:
+            raise RuntimeError('bluez-unavailable')
+        adapters = []
+        for path, interfaces in reply.body[0].items():
+            if 'org.bluez.Adapter1' not in interfaces:
+                continue
+            props = interfaces['org.bluez.Adapter1']
+            item = {'adapter': path, 'powered': props['Powered'].value,
+                    'gattManager': 'org.bluez.GattManager1' in interfaces,
+                    'advertisingManager': 'org.bluez.LEAdvertisingManager1' in interfaces}
+            advertising = interfaces.get('org.bluez.LEAdvertisingManager1', {})
+            item['supportedInstances'] = advertising.get('SupportedInstances').value if 'SupportedInstances' in advertising else None
+            adapters.append(item)
+        print(json.dumps({'adapters': adapters, 'physicalConcurrentAcceptance': False}))
+    finally:
+        bus.disconnect()
+
+try:
+    asyncio.run(main())
+except Exception:
+    print('{"ok":false,"error":"bluez-capability-unavailable"}')
+    sys.exit(1)

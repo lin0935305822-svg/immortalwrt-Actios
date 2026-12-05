@@ -83,6 +83,7 @@ jobs:
 
     - name: Verify checked-in SVCI UFI003 contract
       run: |
+        python3 -m pip install --quiet cryptography dbus-fast==5.0.26
         /bin/sh ./scripts/run_ufi003_preflight.sh .
 
     - name: Show hardware info
@@ -448,6 +449,8 @@ jobs:
         gzip -cd "$image_gz" > "$image_sparse"
         simg2img "$image_sparse" "$image_raw"
         /bin/sh "$GITHUB_WORKSPACE/scripts/verify_ufi003_sta_recovery.sh" \
+          --control-root "$GITHUB_WORKSPACE" --rootfs-image "$image_raw"
+        /bin/sh "$GITHUB_WORKSPACE/scripts/verify_ble_provision.sh" \
           --control-root "$GITHUB_WORKSPACE" --rootfs-image "$image_raw"
         require_rootfs_exec() {
           path="$1"

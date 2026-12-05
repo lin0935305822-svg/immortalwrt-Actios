@@ -23,4 +23,8 @@ python3 ./scripts/test_ufi003_sta_recovery_gate.py --root .
 /bin/sh ./scripts/test_svci_ufi003_source_stage.sh .
 /bin/sh ./scripts/verify_svci_ufi003_release.sh .
 
+python3 ./scripts/test_ble_provision.py --root .
+python3 ./scripts/test_ble_provision_image.py --root .
+dbus-run-session -- python3 ./scripts/test_ble_provision_dbus.py --root .
+
 echo 'SVCI UFI003 unified preflight passed.'

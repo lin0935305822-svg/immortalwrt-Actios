@@ -1,0 +1,414 @@
+#!/usr/bin/python3
+"""BlueZ provisioning service. Never stops STA, bluetoothd, or the VCI service."""
+import asyncio
+import hashlib
+import ipaddress
+import json
+import os
+from pathlib import Path
+import secrets
+import sys
+import time
+sys.path.insert(0, '/usr/lib')
+from cryptography import x509
+from cryptography.hazmat.primitives import serialization
+from dbus_fast import BusType, DBusError, Message, MessageType, PropertyAccess, Variant
+from dbus_fast.aio import MessageBus
+from dbus_fast.service import ServiceInterface, dbus_property, method
+from svci_ble_protocol import SERVICE, IDENTITY, EXCHANGE, CONTROL, STATUS, Session, Reassembly, RateLimit, packed
+
+ROOT = '/com/svci/provision'
+GATT = 'org.bluez.GattCharacteristic1'
+SETTER = '/usr/bin/svci-set-sta-hotspot'
+
+
+async def command(args, data=None):
+    process = await asyncio.create_subprocess_exec(*args, stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+    try:
+        out, _ = await asyncio.wait_for(process.communicate(data), 25)
+    except BaseException:
+        process.kill()
+        await process.wait()
+        raise
+    if process.returncode:
+        raise RuntimeError('command-failed')
+    return out
+
+
+async def network(target=None, since=None):
+    try:
+        info = json.loads(await command(['ubus', 'call', 'network.interface.wifi_sta', 'status']))
+        if not info.get('up'):
+            return None
+        if since is not None and info.get('uptime', 1e12) > time.monotonic() - since + 1:
+            return None
+        addresses = info.get('ipv4-address', [])
+        address = addresses[0]['address'] if addresses else ''
+        parsed = ipaddress.ip_address(address)
+        if parsed.is_loopback or parsed.is_unspecified or parsed.is_link_local:
+            return None
+        interface = info.get('l3_device', '')
+        if not interface:
+            return None
+        link = (await command(['iw', 'dev', interface, 'link'])).decode('utf-8')
+        names = [line.strip()[6:] for line in link.splitlines() if line.strip().startswith('SSID: ')]
+        if not names or (target is not None and names[0] != target):
+            return None
+        return address
+    except Exception:
+        return None
+
+
+def load_identity():
+    state = Path('/overlay/obdclaw/ble-provision')
+    state.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.chmod(state, 0o700)
+    secret = state / 'setup-code'
+    if not secret.exists():
+        temporary = state / 'setup-code.new'
+        fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, 'w') as output:
+            output.write(secrets.token_hex(16) + '\n')
+            output.flush()
+            os.fsync(output.fileno())
+        os.replace(temporary, secret)
+        fd = os.open(state, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    code = secret.read_text().strip()
+    if len(bytes.fromhex(code)) != 16:
+        raise ValueError('setup-code-invalid')
+    certificate = x509.load_pem_x509_certificate(Path('/etc/uhttpd.crt').read_bytes())
+    identity = {
+        'v': 1,
+        'deviceId': Path('/overlay/obdclaw/local-control/device_id').read_text().strip(),
+        'certificateSha256': hashlib.sha256(certificate.public_bytes(serialization.Encoding.DER)).hexdigest()
+    }
+    if len(bytes.fromhex(identity['deviceId'])) != 16:
+        raise ValueError('device-identity-invalid')
+    return identity, code
+
+
+class Service(ServiceInterface):
+    path = ROOT + '/service0'
+
+    def __init__(self):
+        super().__init__('org.bluez.GattService1')
+
+    @dbus_property(access=PropertyAccess.READ)
+    def UUID(self) -> 's':
+        return SERVICE
+
+    @dbus_property(access=PropertyAccess.READ)
+    def Primary(self) -> 'b':
+        return True
+
+    def properties(self):
+        return {'UUID': Variant('s', SERVICE), 'Primary': Variant('b', True)}
+
+
+class Characteristic(ServiceInterface):
+    def __init__(self, app, index, uuid, flags):
+        super().__init__(GATT)
+        self.app, self.uuid, self.flags = app, uuid, flags
+        self.path = Service.path + '/char' + str(index)
+        self.cache = b''
+        self.notifying = False
+
+    @dbus_property(access=PropertyAccess.READ)
+    def UUID(self) -> 's':
+        return self.uuid
+
+    @dbus_property(access=PropertyAccess.READ)
+    def Service(self) -> 'o':
+        return Service.path
+
+    @dbus_property(access=PropertyAccess.READ)
+    def Flags(self) -> 'as':
+        return self.flags
+
+    @dbus_property(access=PropertyAccess.READ)
+    def Notifying(self) -> 'b':
+        return self.notifying
+
+    @dbus_property(access=PropertyAccess.READ)
+    def Value(self) -> 'ay':
+        # The notification is a wakeup. The client reads authenticated status.
+        return b'\x01'
+
+    def properties(self):
+        return {'UUID': Variant('s', self.uuid), 'Service': Variant('o', Service.path),
+                'Flags': Variant('as', self.flags)}
+
+    @method()
+    def ReadValue(self, options: 'a{sv}') -> 'ay':
+        if 'read' not in self.flags:
+            raise DBusError('org.bluez.Error.NotPermitted', 'write-only')
+        peer = options.get('device', Variant('o', '/')).value
+        offset = options.get('offset', Variant('q', 0)).value
+        if self.uuid != IDENTITY:
+            self.app.check_peer(peer)
+        if offset == 0:
+            if self.uuid == IDENTITY:
+                self.cache = packed(self.app.identity)
+            elif self.uuid == EXCHANGE:
+                self.cache = self.app.session.response
+            else:
+                self.cache = self.app.session.seal(self.app.status)
+        if offset > len(self.cache):
+            raise DBusError('org.bluez.Error.InvalidOffset', 'invalid-offset')
+        return self.cache[offset:]
+
+    @method()
+    def WriteValue(self, value: 'ay', options: 'a{sv}'):
+        if 'write' not in self.flags:
+            raise DBusError('org.bluez.Error.NotPermitted', 'read-only')
+        if options.get('offset', Variant('q', 0)).value != 0 or len(value) > 512:
+            raise DBusError('org.bluez.Error.InvalidValueLength', 'invalid-write')
+        peer = options.get('device', Variant('o', '/')).value
+        try:
+            self.app.write(self.uuid, peer, bytes(value))
+        except Exception:
+            self.app.limiter.failed()
+            raise DBusError('org.bluez.Error.NotAuthorized', 'provision-request-rejected')
+
+    @method()
+    def StartNotify(self):
+        if self.uuid != STATUS:
+            raise DBusError('org.bluez.Error.NotSupported', 'not-notifiable')
+        self.notifying = True
+        self.emit_properties_changed({'Notifying': True})
+
+    @method()
+    def StopNotify(self):
+        self.notifying = False
+        self.emit_properties_changed({'Notifying': False})
+
+
+class Objects(ServiceInterface):
+    def __init__(self, nodes):
+        super().__init__('org.freedesktop.DBus.ObjectManager')
+        self.nodes = nodes
+
+    @method()
+    def GetManagedObjects(self) -> 'a{oa{sa{sv}}}':
+        return {node.path: {node.name: node.properties()} for node in self.nodes}
+
+
+class Advertisement(ServiceInterface):
+    path = ROOT + '/advertisement0'
+
+    def __init__(self):
+        super().__init__('org.bluez.LEAdvertisement1')
+
+    @dbus_property(access=PropertyAccess.READ)
+    def Type(self) -> 's':
+        return 'peripheral'
+
+    @dbus_property(access=PropertyAccess.READ)
+    def ServiceUUIDs(self) -> 'as':
+        return [SERVICE]
+
+    @dbus_property(access=PropertyAccess.READ)
+    def LocalName(self) -> 's':
+        return 'SVCI-410'
+
+    @method()
+    def Release(self):
+        pass
+
+
+class Application:
+    def __init__(self, bus, adapter, identity, code):
+        self.bus, self.adapter, self.identity, self.code = bus, adapter, identity, code
+        self.limiter = RateLimit()
+        self.session = None
+        self.peer = None
+        self.fragments = {}
+        self.status = {'v': 1, 'state': 'WAITING'}
+        self.job = None
+        self.confirmation = asyncio.Event()
+        self.transaction = None
+        self.started = time.monotonic()
+        self.offline_since = self.started
+        self.advertising = False
+        self.nodes = [Service()]
+        for index, (uuid, flags) in enumerate([(IDENTITY, ['read']),
+            (EXCHANGE, ['read', 'write']), (CONTROL, ['write']), (STATUS, ['read', 'notify'])]):
+            self.nodes.append(Characteristic(self, index, uuid, flags))
+        self.status_char = self.nodes[-1]
+
+    def check_peer(self, peer):
+        if not self.session or self.peer != peer or time.monotonic() > self.session.deadline:
+            raise DBusError('org.bluez.Error.NotAuthorized', 'session-required')
+
+    def write(self, uuid, peer, value):
+        self.limiter.check()
+        if uuid == EXCHANGE:
+            if self.job and not self.job.done():
+                raise ValueError('provision-busy')
+            if self.session and self.peer != peer and time.monotonic() < self.session.deadline:
+                raise ValueError('session-busy')
+        else:
+            self.check_peer(peer)
+        for stale, assembler in list(self.fragments.items()):
+            if time.monotonic() > assembler.deadline:
+                self.fragments.pop(stale, None)
+        key = (uuid, peer)
+        if key not in self.fragments:
+            if len(self.fragments) >= 4:
+                raise ValueError('too-many-peers')
+            self.fragments[key] = Reassembly()
+        try:
+            frame = self.fragments[key].feed(value)
+        except Exception:
+            self.fragments.pop(key, None)
+            raise
+        if frame is None:
+            return
+        self.fragments.pop(key, None)
+        if uuid == EXCHANGE:
+            self.session = Session(self.identity, self.code, frame)
+            self.peer = peer
+            self.publish('WAITING')
+            return
+        request = self.session.open(frame)
+        if request.get('v') != 1:
+            raise ValueError('protocol-version')
+        if request.get('action') == 'apply':
+            from svci_sta_profile import validate
+            validate(request.get('ssid'), request.get('psk'))
+            if self.job and not self.job.done():
+                raise ValueError('provision-busy')
+            self.transaction = secrets.token_hex(16)
+            self.confirmation.clear()
+            self.job = asyncio.create_task(self.provision(request['ssid'], request['psk']))
+        elif request.get('action') == 'confirm' and request.get('transaction') == self.transaction:
+            if self.status.get('state') != 'VERIFYING':
+                raise ValueError('not-ready')
+            self.confirmation.set()
+        else:
+            raise ValueError('invalid-action')
+
+    def publish(self, state, **fields):
+        self.status = {'v': 1, 'state': state, **fields}
+        if self.status_char.notifying:
+            self.status_char.emit_properties_changed({'Value': b'\x01'})
+
+    async def provision(self, ssid, key):
+        transaction = self.transaction
+        begun = False
+        committed = False
+        try:
+            self.publish('PROVISIONING')
+            # Only this helper mutates UCI. Key never appears in argv or errors.
+            applying_since = time.monotonic()
+            await command([SETTER, '--begin', transaction, ssid], key.encode('ascii') + b'\n')
+            key = None
+            begun = True
+            deadline = time.monotonic() + 90
+            while time.monotonic() < deadline:
+                address = await network(ssid, applying_since)
+                if address:
+                    self.publish('VERIFYING', ip=address, transaction=transaction)
+                    await asyncio.wait_for(self.confirmation.wait(), 45)
+                    await command([SETTER, '--commit', transaction])
+                    committed = True
+                    self.publish('CONNECTED', ip=address)
+                    self.started = time.monotonic() - 180
+                    return
+                await asyncio.sleep(2)
+            raise TimeoutError('network-timeout')
+        except BaseException:
+            self.publish('ROLLBACK')
+            try:
+                if begun:
+                    await command([SETTER, '--rollback', transaction])
+                else:
+                    # The writer also recovers when apply failed partway.
+                    await command([SETTER, '--recover'])
+                self.publish('FAILED', error='connect-or-verification-timeout', restored=True)
+            except Exception:
+                self.publish('FAILED', error='rollback-failed', restored=False)
+                # A retained journal is recovered before service starts again.
+                raise RuntimeError('rollback-failed')
+        finally:
+            key = None
+            if not committed:
+                self.transaction = None
+
+    async def bluez(self, interface, member, signature='', body=None):
+        reply = await self.bus.call(Message(destination='org.bluez', path=self.adapter,
+            interface=interface, member=member, signature=signature, body=body or []))
+        if reply.message_type == MessageType.ERROR:
+            raise RuntimeError('bluez-registration-failed')
+        return reply
+
+    async def advertise(self, enabled):
+        if enabled == self.advertising:
+            return
+        if enabled:
+            await self.bluez('org.bluez.LEAdvertisingManager1', 'RegisterAdvertisement',
+                             'oa{sv}', [Advertisement.path, {}])
+        else:
+            await self.bluez('org.bluez.LEAdvertisingManager1', 'UnregisterAdvertisement',
+                             'o', [Advertisement.path])
+        self.advertising = enabled
+
+    async def run(self):
+        for node in self.nodes:
+            self.bus.export(node.path, node)
+        self.bus.export(ROOT, Objects(self.nodes))
+        self.bus.export(Advertisement.path, Advertisement())
+        await self.bluez('org.bluez.GattManager1', 'RegisterApplication', 'oa{sv}', [ROOT, {}])
+        print('bluetooth BLE provisioning GATT registered', flush=True)
+        while True:
+            now = time.monotonic()
+            address = await network()
+            if address:
+                self.offline_since = now
+            active = self.job and not self.job.done()
+            if self.job and self.job.done() and self.job.exception():
+                raise RuntimeError('provision-recovery-required')
+            if self.session and now > self.session.deadline and not active:
+                self.session = None
+                self.peer = None
+            # A reboot opens a bounded reconfiguration window even when STA works.
+            # A sustained offline link reopens it without stopping A30M or STA.
+            desired = (now - self.started < 180 or now - self.offline_since > 30 or
+                       (bool(self.session) and self.status['state'] != 'CONNECTED') or
+                       self.status['state'] == 'FAILED')
+            await self.advertise(desired)
+            await asyncio.sleep(3)
+
+
+async def main():
+    os.umask(0o077)
+    await command([SETTER, '--recover'])
+    identity, code = load_identity()
+    bus = await MessageBus(bus_type=BusType.SYSTEM).connect()
+    reply = await bus.call(Message(destination='org.bluez', path='/',
+        interface='org.freedesktop.DBus.ObjectManager', member='GetManagedObjects'))
+    if reply.message_type == MessageType.ERROR:
+        raise RuntimeError('bluez-unavailable')
+    adapters = [path for path, interfaces in reply.body[0].items()
+                if 'org.bluez.GattManager1' in interfaces and
+                   'org.bluez.LEAdvertisingManager1' in interfaces]
+    if not adapters:
+        raise RuntimeError('gatt-or-advertising-unavailable')
+    try:
+        await Application(bus, adapters[0], identity, code).run()
+    finally:
+        bus.disconnect()
+
+
+if __name__ == '__main__':
+    try:
+        asyncio.run(main())
+    except Exception:
+        # Deliberately omit exception text and subprocess input/output.
+        print('bluetooth BLE provisioning unavailable; check GATT capability and recovery.', file=sys.stderr)
+        sys.exit(1)

@@ -1,0 +1,15 @@
+#!/usr/bin/python3
+"""Factory-only label export. Contains a secret. Never include in build logs."""
+import hashlib
+import json
+from pathlib import Path
+from cryptography import x509
+from cryptography.hazmat.primitives import serialization
+
+certificate = x509.load_pem_x509_certificate(Path('/etc/uhttpd.crt').read_bytes())
+print(json.dumps({
+    'v': 1,
+    'deviceId': Path('/overlay/obdclaw/local-control/device_id').read_text().strip(),
+    'certificateSha256': hashlib.sha256(certificate.public_bytes(serialization.Encoding.DER)).hexdigest(),
+    'setupCode': Path('/overlay/obdclaw/ble-provision/setup-code').read_text().strip()
+}))
