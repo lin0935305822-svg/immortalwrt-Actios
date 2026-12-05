@@ -83,7 +83,7 @@ jobs:
 
     - name: Verify checked-in SVCI UFI003 contract
       run: |
-        python3 -m pip install --quiet cryptography dbus-fast==5.0.26
+        python3 -m pip install --quiet cryptography pycryptodomex pynacl dbus-fast==5.0.26
         /bin/sh ./scripts/run_ufi003_preflight.sh .
 
     - name: Show hardware info
