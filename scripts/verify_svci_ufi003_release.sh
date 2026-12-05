@@ -42,6 +42,26 @@ verify_all_custom_scripts_executable() {
             echo "custom script is not executable: $non_executable" >&2
             exit 1
         }
+        # Permissions alone do not make a Windows-edited script runnable.
+        # Parse the actual staged bytes, including extensionless init scripts.
+        find "$directory" -type f -exec /bin/sh -c '
+            for script do
+                IFS= read -r header < "$script" || true
+                case "$header" in
+                    "#!/bin/sh"*)
+                        cr=$(printf "\r")
+                        if grep -q "$cr" "$script"; then
+                            echo "CRLF/CR in custom shell script: $script" >&2
+                            exit 1
+                        fi
+                        /bin/sh -n "$script" || exit 1
+                        ;;
+                esac
+            done
+        ' syntax-check {} + || {
+            echo "custom shell script failed syntax validation in $directory" >&2
+            exit 1
+        }
     done
 }
 
@@ -105,6 +125,8 @@ grep -Fq 'set_timer "$red" 120 120' files/usr/sbin/obdclaw_led_status
 grep -Fq 'set_timer "$blue" 120 120' files/usr/sbin/obdclaw_led_status
 grep -Fq 'set_timer "$blue" 1000 1000' files/usr/sbin/obdclaw_led_status
 /bin/sh "$control_root/scripts/verify_ufi003_sta_profile.sh" --rootfs-root .
+/bin/sh "$control_root/scripts/verify_ufi003_sta_recovery.sh" --control-root "$control_root" --rootfs-root files
+/bin/sh "$control_root/scripts/verify_ufi003_vci_boot_policy.sh" --rootfs-root files
 grep -Fq 'modprobe btqca' files/usr/bin/bluetooth_spp_manager.sh
 grep -Fq 'modprobe btqcomsmd' files/usr/bin/bluetooth_spp_manager.sh
 grep -Fq '/etc/init.d/bluetoothd start' files/usr/bin/bluetooth_spp_manager.sh
@@ -123,15 +145,15 @@ grep -Fq 'sta status' files/usr/bin/usb_console_debug.sh
 grep -Fq 'sta status rc=' files/usr/bin/usb_console_debug.sh
 grep -Fq "INTERFACE='wifi_sta'" files/usr/bin/sta_dhcp_recover.sh
 grep -Fq "WIRELESS_DEVICE='phy0-sta0'" files/usr/bin/sta_dhcp_recover.sh
-grep -Fq 'MAX_WAIT_SECONDS=45' files/usr/bin/sta_dhcp_recover.sh
+grep -Fq 'DHCP_SETTLE_SECONDS=45' files/usr/bin/sta_dhcp_recover.sh
+grep -Fq 'AUTH_SETTLE_SECONDS=60' files/usr/bin/sta_dhcp_recover.sh
+grep -Fq 'RENEW_INTERVAL_SECONDS=45' files/usr/bin/sta_dhcp_recover.sh
+grep -Fq '/proc/uptime' files/usr/bin/sta_dhcp_recover.sh
+grep -Fq 'while :' files/usr/bin/sta_dhcp_recover.sh
 grep -Fq 'ubus call "network.interface.$INTERFACE" renew' files/usr/bin/sta_dhcp_recover.sh
-grep -Fq 'no further retries this boot' files/usr/bin/sta_dhcp_recover.sh
+grep -Fq "link_state='unknown'" files/usr/bin/sta_dhcp_recover.sh
 if grep -Eq '(^|[^[:alnum:]_])wifi[[:space:]]+(down|reload)|ifdown' files/usr/bin/sta_dhcp_recover.sh; then
     echo 'STA recovery must not tear down a wireless interface' >&2
-    exit 1
-fi
-if grep -Eq 'respawn|procd_' files/etc/init.d/sta_dhcp_recover; then
-    echo 'STA recovery init service must be one-shot and must not respawn' >&2
     exit 1
 fi
 grep -Fq 'vci target=' files/usr/bin/usb_console_debug.sh

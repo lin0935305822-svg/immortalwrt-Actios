@@ -34,6 +34,20 @@ require_text 'Verify compiled UFI003 WCN36xx source'
 require_text 'scripts/apply_ufi003_wcn36xx_fix.sh'
 require_text '--prepared-source'
 require_text '/bin/sh "$GITHUB_WORKSPACE/scripts/verify_ufi003_taskset_image.sh" "$image_raw"'
+require_text 'verify_ufi003_sta_recovery.sh'
+require_text '--rootfs-image "$image_raw"'
+require_text 'publish_release:'
+require_text "UPLOAD_RELEASE: \${{ inputs.publish_release && 'true' || 'false' }}"
+require_text 'if: always() && inputs.publish_release && !inputs.ramoops_diag'
+publish_default=$(awk '
+    /^      publish_release:/ { selected = 1; next }
+    selected && /^      [a-z_]+:/ { exit }
+    selected && $1 == "default:" { print $2 }
+' "$workflow")
+[ "$publish_default" = false ] || {
+    echo 'Test builds must default to artifact-only, without release publication' >&2
+    exit 1
+}
 require_text 'TZ: Asia/Shanghai'
 require_text '/bin/sh ./scripts/run_ufi003_preflight.sh .'
 require_text '--control-root "$GITHUB_WORKSPACE"'
@@ -53,6 +67,10 @@ for script in \
     './scripts/verify_ufi003_workflow_policy.sh .' \
     './scripts/test_ufi003_taskset_image.py' \
     './scripts/test_wcn36xx_scan_band_guard.sh .' \
+    './scripts/test_sta_dhcp_recover.sh .' \
+    './scripts/test_ufi003_sta_recovery_gate.py --root .' \
+    './scripts/test_ufi003_candidate_workflow.py --root .' \
+    './scripts/test_ufi003_vci_boot_policy.sh .' \
     './scripts/verify_ufi003_config_consistency.sh config/ufi003.config' \
     './scripts/test_rfcomm_a30m_bluez_readiness.sh .' \
     './scripts/test_ufi003_dropbear_startup.sh .' \

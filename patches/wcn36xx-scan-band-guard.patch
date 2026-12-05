@@ -7,7 +7,7 @@ is NULL. The subsequent survey update dereferences sband->channels in
 RX IRQ context, leading to a NULL pointer exception and panic.
 
 Only infer 5 GHz when that band is registered. Reject any remaining
-unsupported-band result before both the survey update and mac80211 RX.
+unsupported-band or unregistered-channel result before both survey and RX.
 
 --- a/drivers/net/wireless/ath/wcn36xx/txrx.c
 +++ b/drivers/net/wireless/ath/wcn36xx/txrx.c
@@ -22,11 +22,12 @@ unsupported-band result before both the survey update and mac80211 RX.
  			status.band = NL80211_BAND_5GHZ;
  			status.freq = ieee80211_channel_to_frequency(ab_rx_ch_map[hwch - 1],
  								     status.band);
-@@ -380,6 +382,9 @@ int wcn36xx_rx_skb(struct wcn36xx *wcn, struct sk_buff *skb)
+@@ -380,6 +382,10 @@ int wcn36xx_rx_skb(struct wcn36xx *wcn, struct sk_buff *skb)
  		status.freq = WCN36XX_CENTER_FREQ(wcn);
  	}
  
-+	if (!wcn->hw->wiphy->bands[status.band])
++	if (!wcn->hw->wiphy->bands[status.band] ||
++	    !ieee80211_get_channel(wcn->hw->wiphy, status.freq))
 +		goto drop;
 +
  	wcn36xx_update_survey(wcn, status.signal, get_snr(bd),

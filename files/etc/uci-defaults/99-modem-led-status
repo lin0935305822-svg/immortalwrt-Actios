@@ -38,7 +38,7 @@ if [ -f /etc/init.d/bluetooth_spp_service ]; then
     /etc/init.d/bluetooth_spp_service enable >/dev/null 2>&1 || true
 fi
 if [ -f /etc/init.d/rfcomm_a30m ]; then
-    /etc/init.d/rfcomm_a30m enable >/dev/null 2>&1 || true
+    /etc/init.d/rfcomm_a30m disable >/dev/null 2>&1 || true
 fi
 
 # The development Runner deployer uses the stock Dropbear transport only on

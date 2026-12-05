@@ -6,12 +6,15 @@ root="${1:-.}"
 cd "$root"
 
 /bin/sh ./scripts/verify_ufi003_workflow_policy.sh .
+python3 ./scripts/test_ufi003_candidate_workflow.py --root .
 /bin/sh ./scripts/test_wcn36xx_scan_band_guard.sh .
 python3 ./scripts/test_ufi003_taskset_image.py
 /bin/sh ./scripts/verify_ufi003_config_consistency.sh config/ufi003.config
 /bin/sh ./scripts/test_ufi003_sta_profile.sh .
 /bin/sh ./scripts/test_sta_dhcp_recover.sh .
+python3 ./scripts/test_ufi003_sta_recovery_gate.py --root .
 /bin/sh ./scripts/test_rfcomm_a30m_bluez_readiness.sh .
+/bin/sh ./scripts/test_ufi003_vci_boot_policy.sh .
 /bin/sh ./scripts/test_ufi003_dropbear_startup.sh .
 /bin/sh ./scripts/test_obdclaw_local_control.sh .
 /bin/sh ./scripts/test_obdclaw_local_control_setup.sh .

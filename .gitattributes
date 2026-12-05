@@ -1,0 +1,17 @@
+# UI helpers and release scripts must remain LF in Windows/Linux checkouts.
+*.cgi text eol=lf
+*.awk text eol=lf
+*.sh text eol=lf
+files/etc/config/** text eol=lf
+files/etc/init.d/** text eol=lf
+files/etc/uci-defaults/** text eol=lf
+files/etc/hotplug.d/** text eol=lf
+files/lib/preinit/** text eol=lf
+files/usr/bin/** text eol=lf
+files/usr/sbin/** text eol=lf
+files/www/cgi-bin/** text eol=lf
+scripts/test_sta_dhcp_recover.py text eol=lf
+scripts/test_ufi003_sta_recovery_gate.py text eol=lf
+scripts/test_wcn36xx_scan_band_guard.py text eol=lf
+patches/wcn36xx-scan-band-guard.patch text eol=lf
+tests/fixtures/backports-6.18.26/** text eol=lf

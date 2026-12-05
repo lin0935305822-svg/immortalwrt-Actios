@@ -47,8 +47,18 @@ struct wcn36xx_rx_bd { unsigned int reserved0, rx_ch, rf_band, scan_learn; };
 static int ieee80211_channel_to_frequency(int channel, int band)
 {
     if (band == NL80211_BAND_2GHZ)
-        return channel == 14 ? 2484 : 2407 + 5 * channel;
+        return channel == 14 ? 2484 : (channel > 0 && channel < 14 ? 2407 + 5 * channel : 0);
     return 5000 + 5 * channel;
+}
+static inline struct ieee80211_channel *ieee80211_get_channel(struct wiphy *wiphy, int freq)
+{
+    for (int band = 0; band < 2; band++) {
+        struct ieee80211_supported_band *sband = wiphy->bands[band];
+        if (!sband) continue;
+        for (int i = 0; i < sband->n_channels; i++)
+            if (sband->channels[i].center_freq == freq) return &sband->channels[i];
+    }
+    return NULL;
 }
 '''
 
@@ -72,13 +82,20 @@ int main(int argc, char **argv)
         return 77; /* The vulnerable source must fault before reaching here. */
     }
 
-    /* Valid 2.4 GHz scan channels must stay on the only registered band. */
+    /* Exhaust the real 2-bit band and 5-bit channel fields on WCN3620. */
     for (rf = 0; rf < 4; rf++) {
-        for (channel = 1; channel <= 14; channel++) {
+        for (channel = 0; channel < 32; channel++) {
             bd.rf_band = rf;
-            bd.rx_ch = channel;
-            assert(exercise_rx_band(&wcn, &bd, &frequency) == NL80211_BAND_2GHZ);
-            assert(frequency == two_channels[channel - 1].center_freq);
+            bd.reserved0 = channel >> 4;
+            bd.rx_ch = channel & 15;
+            memset(wcn.chan_survey, 0, sizeof(wcn.chan_survey));
+            if (channel >= 1 && channel <= 14) {
+                assert(exercise_rx_band(&wcn, &bd, &frequency) == NL80211_BAND_2GHZ);
+                assert(frequency == two_channels[channel - 1].center_freq);
+            } else {
+                assert(exercise_rx_band(&wcn, &bd, &frequency) == -1);
+                assert(wcn.chan_survey[0].rssi == 0);
+            }
             count++;
         }
     }
@@ -87,6 +104,7 @@ int main(int argc, char **argv)
     wiphy.bands[NL80211_BAND_5GHZ] = &five;
     for (rf = 0; rf < 4; rf++) {
         bd.rf_band = rf;
+        bd.reserved0 = 0;
         bd.rx_ch = 1;
         assert(exercise_rx_band(&wcn, &bd, &frequency) == (rf == 1 ? 0 : 1));
         assert(frequency == (rf == 1 ? 2412 : 5180));
