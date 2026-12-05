@@ -1,0 +1,23 @@
+#!/bin/sh
+# Local provisioning only. Read the WPA2 key from stdin to avoid command-line exposure.
+set -eu
+
+usage() { echo 'usage: svci-set-sta-hotspot SSID < key-file' >&2; exit 2; }
+[ "$#" -eq 1 ] || usage
+ssid=$1
+LC_ALL=C
+export LC_ALL
+[ "${#ssid}" -ge 1 ] && [ "${#ssid}" -le 32 ] || usage
+case "$ssid" in *[![:print:]]*) usage;; esac
+IFS= read -r key || [ -n "${key:-}" ] || usage
+[ "${#key}" -ge 8 ] && [ "${#key}" -le 63 ] || usage
+case "$key" in *[![:print:]]*) usage;; esac
+
+uci -q get wireless.sta >/dev/null || { echo 'STA profile missing' >&2; exit 1; }
+uci set "wireless.sta.ssid=$ssid"
+uci set "wireless.sta.key=$key"
+uci set wireless.sta.encryption='psk2'
+uci commit wireless
+unset key
+wifi reload
+echo 'STA hotspot profile saved; check DHCP and the pinned TLS identity.'

@@ -1,0 +1,9 @@
+<?xml version="1.0" standalone="no"?>
+<!DOCTYPE service-group SYSTEM "avahi-service.dtd">
+<service-group>
+  <name>SVCI-410</name>
+  <service>
+    <type>_obdclaw._tcp</type>
+    <port>8443</port>
+  </service>
+</service-group>

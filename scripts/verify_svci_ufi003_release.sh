@@ -73,6 +73,7 @@ if [ -f config/ufi003.config ]; then
     require_config_once 'CONFIG_PACKAGE_bluez-utils=y'
     require_config_once 'CONFIG_PACKAGE_bluez-libs=y'
     require_config_once 'CONFIG_PACKAGE_dbus=y'
+    require_config_once 'CONFIG_PACKAGE_avahi-nodbus-daemon=y'
     require_config_once 'CONFIG_PACKAGE_uhttpd=y'
     require_config_once 'CONFIG_PACKAGE_libuhttpd-openssl=y'
     require_config_once 'CONFIG_PACKAGE_openssl-util=y'
@@ -98,6 +99,10 @@ require_file files/www/cgi-bin/obdclaw-runner.cgi
 require_file files/etc/config/uhttpd
 require_file files/etc/config/wireless
 require_file files/etc/config/network
+require_file files/etc/avahi/services/obdclaw.service
+require_exec files/usr/bin/svci-set-sta-hotspot
+grep -Fq '<type>_obdclaw._tcp</type>' files/etc/avahi/services/obdclaw.service
+grep -Fq '<port>8443</port>' files/etc/avahi/services/obdclaw.service
 require_file files/etc/config/dropbear
 require_file files/etc/uci-defaults/92-obdclaw-tls-firewall
 
@@ -196,9 +201,14 @@ if grep -Eq 'dropbear\.@dropbear\[0\]\.(DirectInterface|Interface)' files/etc/uc
     echo 'Dropbear must not bind directly to wifi_sta' >&2
     exit 1
 fi
-grep -Fq "firewall.obdclaw_tls_control.src_ip='192.168.0.0/24'" files/etc/uci-defaults/92-obdclaw-tls-firewall
+if grep -Fq 'firewall.obdclaw_tls_control.src_ip=' files/etc/uci-defaults/92-obdclaw-tls-firewall; then
+    echo 'TLS control must accept the current STA DHCP subnet' >&2
+    exit 1
+fi
 grep -Fq "firewall.obdclaw_tls_control.dest_port='8443'" files/etc/uci-defaults/92-obdclaw-tls-firewall
 grep -Fq "firewall.obdclaw_tls_control.target='ACCEPT'" files/etc/uci-defaults/92-obdclaw-tls-firewall
+grep -Fq "firewall.obdclaw_mdns.src='wifi_sta'" files/etc/uci-defaults/92-obdclaw-tls-firewall
+grep -Fq "firewall.obdclaw_mdns.dest_port='5353'" files/etc/uci-defaults/92-obdclaw-tls-firewall
 
 if grep -Eq 'hciattach|ttyHS0|ttyMSM1|ttyS1' files/usr/bin/bluetooth_spp_manager.sh; then
     echo 'forbidden UART Bluetooth fallback found' >&2

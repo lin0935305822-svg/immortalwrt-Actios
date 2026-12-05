@@ -1,6 +1,6 @@
 #!/bin/sh
 # The production station is an untrusted uplink.  Expose only the pinned TLS
-# control API to peers on the configured TP-LINK LAN; keep all other input,
+# control API to peers on the associated STA network; keep all other input,
 # including HTTP/80, rejected.
 if command -v uci >/dev/null 2>&1 && [ -f /etc/config/firewall ]; then
     uci -q delete firewall.wifi_sta_control
@@ -27,10 +27,17 @@ if command -v uci >/dev/null 2>&1 && [ -f /etc/config/firewall ]; then
     uci set firewall.obdclaw_tls_control='rule'
     uci set firewall.obdclaw_tls_control.name='Allow-OBDclaw-TLS-Control'
     uci set firewall.obdclaw_tls_control.src='wifi_sta'
-    uci set firewall.obdclaw_tls_control.src_ip='192.168.0.0/24'
     uci set firewall.obdclaw_tls_control.proto='tcp'
     uci set firewall.obdclaw_tls_control.dest_port='8443'
     uci set firewall.obdclaw_tls_control.target='ACCEPT'
+
+    uci -q delete firewall.obdclaw_mdns
+    uci set firewall.obdclaw_mdns='rule'
+    uci set firewall.obdclaw_mdns.name='Allow-OBDclaw-mDNS'
+    uci set firewall.obdclaw_mdns.src='wifi_sta'
+    uci set firewall.obdclaw_mdns.proto='udp'
+    uci set firewall.obdclaw_mdns.dest_port='5353'
+    uci set firewall.obdclaw_mdns.target='ACCEPT'
     uci commit firewall
     /etc/init.d/firewall restart >/dev/null 2>&1 || true
 fi
