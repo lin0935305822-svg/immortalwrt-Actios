@@ -1,7 +1,6 @@
 #!/usr/bin/python3
 """BlueZ provisioning service. Never stops STA, bluetoothd, or the VCI service."""
 import asyncio
-import hashlib
 import ipaddress
 import json
 import os
@@ -10,12 +9,10 @@ import secrets
 import sys
 import time
 sys.path.insert(0, '/usr/lib')
-from cryptography import x509
-from cryptography.hazmat.primitives import serialization
 from dbus_fast import BusType, DBusError, Message, MessageType, PropertyAccess, Variant
 from dbus_fast.aio import MessageBus
 from dbus_fast.service import ServiceInterface, dbus_property, method
-from svci_ble_protocol import SERVICE, IDENTITY, EXCHANGE, CONTROL, STATUS, Session, Reassembly, RateLimit, packed
+from svci_ble_protocol import SERVICE, IDENTITY, EXCHANGE, CONTROL, STATUS, Session, Reassembly, RateLimit, packed, certificate_sha256
 
 ROOT = '/com/svci/provision'
 GATT = 'org.bluez.GattCharacteristic1'
@@ -81,11 +78,10 @@ def load_identity():
     code = secret.read_text().strip()
     if len(bytes.fromhex(code)) != 16:
         raise ValueError('setup-code-invalid')
-    certificate = x509.load_pem_x509_certificate(Path('/etc/uhttpd.crt').read_bytes())
     identity = {
         'v': 1,
         'deviceId': Path('/overlay/obdclaw/local-control/device_id').read_text().strip(),
-        'certificateSha256': hashlib.sha256(certificate.public_bytes(serialization.Encoding.DER)).hexdigest()
+        'certificateSha256': certificate_sha256(Path('/etc/uhttpd.crt').read_bytes())
     }
     if len(bytes.fromhex(identity['deviceId'])) != 16:
         raise ValueError('device-identity-invalid')

@@ -24,7 +24,7 @@ import svci_sta_profile as sta
 
 try:
     from cryptography.hazmat.primitives import hashes, serialization
-    from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
+    from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey, X25519PublicKey
     from cryptography.hazmat.primitives.ciphers.aead import AESGCM
     from cryptography.hazmat.primitives.kdf.hkdf import HKDF
     import svci_ble_protocol as protocol
@@ -110,7 +110,7 @@ class ProtocolTests(unittest.TestCase):
             identity['certificateSha256']) + public + nonce + server + protocol.unb64(response['nonce'], 16)
         self.assertTrue(hmac.compare_digest(protocol.unb64(response['proof'], 32),
             hmac.digest(bytes.fromhex(code), b'server' + transcript, 'sha256')))
-        shared = client.exchange(protocol.X25519PublicKey.from_public_bytes(server))
+        shared = client.exchange(X25519PublicKey.from_public_bytes(server))
         salt = hmac.digest(bytes.fromhex(code), transcript, 'sha256')
         keys = HKDF(hashes.SHA256(), 64, salt, protocol.CONTEXT).derive(shared)
         return session, keys, hashlib.sha256(transcript).digest()

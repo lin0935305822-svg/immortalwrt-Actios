@@ -6,10 +6,8 @@ import json
 import os
 import struct
 import time
-from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey, X25519PublicKey
-from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+from Cryptodome.Cipher import AES
+from nacl.bindings import crypto_scalarmult, crypto_scalarmult_base
 
 SERVICE = '71d10000-6bcb-4b0a-9a26-37e0a10c4410'
 IDENTITY = '71d10001-6bcb-4b0a-9a26-37e0a10c4410'
@@ -33,6 +31,43 @@ def unb64(value, length):
 
 def packed(value):
     return json.dumps(value, separators=(',', ':')).encode('utf-8')
+
+
+def certificate_sha256(pem):
+    start = b'-----BEGIN CERTIFICATE-----'
+    end = b'-----END CERTIFICATE-----'
+    if pem.count(start) != 1 or pem.count(end) != 1:
+        raise ValueError('certificate-format')
+    body = pem.split(start, 1)[1].split(end, 1)[0]
+    der = base64.b64decode(b''.join(body.split()), validate=True)
+    if not der:
+        raise ValueError('certificate-empty')
+    return hashlib.sha256(der).hexdigest()
+
+
+def hkdf(secret, salt, info, length):
+    key = hmac.digest(salt, secret, 'sha256')
+    result = b''
+    block = b''
+    counter = 1
+    while len(result) < length:
+        block = hmac.digest(key, block + info + bytes([counter]), 'sha256')
+        result += block
+        counter += 1
+    return result[:length]
+
+
+def encrypt(key, nonce, clear, aad):
+    cipher = AES.new(key, AES.MODE_GCM, nonce=nonce, mac_len=16)
+    cipher.update(aad)
+    ciphertext, tag = cipher.encrypt_and_digest(clear)
+    return ciphertext + tag
+
+
+def decrypt(key, nonce, frame, aad):
+    cipher = AES.new(key, AES.MODE_GCM, nonce=nonce, mac_len=16)
+    cipher.update(aad)
+    return cipher.decrypt_and_verify(frame[:-16], frame[-16:])
 
 
 class RateLimit:
@@ -96,19 +131,18 @@ class Session:
             raise ValueError('protocol-version')
         public = unb64(client['pub'], 32)
         client_nonce = unb64(client['nonce'], 16)
-        private = X25519PrivateKey.generate()
-        own_public = private.public_key().public_bytes(
-            serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+        private = os.urandom(32)
+        own_public = crypto_scalarmult_base(private)
         nonce = os.urandom(16)
         transcript = (CONTEXT + bytes.fromhex(identity['deviceId']) +
                       bytes.fromhex(identity['certificateSha256']) + public +
                       client_nonce + own_public + nonce)
         secret = bytes.fromhex(setup_code)
         salt = hmac.digest(secret, transcript, 'sha256')
-        shared = private.exchange(X25519PublicKey.from_public_bytes(public))
-        keys = HKDF(hashes.SHA256(), 64, salt, CONTEXT).derive(shared)
-        self.receive_key = AESGCM(keys[:32])
-        self.send_key = AESGCM(keys[32:])
+        shared = crypto_scalarmult(private, public)
+        keys = hkdf(shared, salt, CONTEXT, 64)
+        self.receive_key = keys[:32]
+        self.send_key = keys[32:]
         self.aad = hashlib.sha256(transcript).digest()
         self.received = 0
         self.sent = 0
@@ -121,7 +155,7 @@ class Session:
         sequence = struct.unpack('!Q', frame[:8])[0]
         if sequence != self.received:
             raise ValueError('replay-or-order')
-        clear = self.receive_key.decrypt(b'CLNT' + frame[:8], frame[8:], self.aad + b'C')
+        clear = decrypt(self.receive_key, b'CLNT' + frame[:8], frame[8:], self.aad + b'C')
         value = json.loads(clear)
         self.received += 1
         return value
@@ -129,4 +163,4 @@ class Session:
     def seal(self, value):
         sequence = struct.pack('!Q', self.sent)
         self.sent += 1
-        return sequence + self.send_key.encrypt(b'SRVR' + sequence, packed(value), self.aad + b'S')
+        return sequence + encrypt(self.send_key, b'SRVR' + sequence, packed(value), self.aad + b'S')

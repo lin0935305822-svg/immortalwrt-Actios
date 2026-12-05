@@ -34,7 +34,7 @@ if [ -n "$rootfs_image" ]; then
     printf '%s\n' "$startup" | grep -q 'Type: symlink' || exit 1
     printf '%s\n' "$startup" | grep -Fq 'Fast link dest: "../init.d/obdclaw_ble_provision"' || exit 1
     debugfs -R 'cat /usr/lib/opkg/status' "$rootfs_image" 2>/dev/null > "$rootfs_root/packages"
-    for package in python3-light python3-asyncio python3-cryptography python3-dbus-fast; do
+    for package in python3-light python3-asyncio python3-cryptodomex python3-pynacl python3-dbus-fast; do
         awk -v package="$package" 'BEGIN { RS="" } $0 ~ "(^|\n)Package: " package "(\n|$)" && $0 ~ /Status: install ok installed/ { found=1 } END { exit !found }' "$rootfs_root/packages" || {
             echo "BLE dependency absent: $package" >&2; exit 1
         }

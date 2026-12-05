@@ -12,7 +12,7 @@ root=Path(parser.parse_args().root).resolve()
 paths=['usr/bin/obdclaw_ble_provision','usr/bin/obdclaw-ble-label','usr/bin/obdclaw-ble-capability',
        'usr/bin/svci-set-sta-hotspot','usr/lib/svci_ble_protocol.py','usr/lib/svci_sta_profile.py',
        'etc/init.d/obdclaw_ble_provision']
-packages=['python3-light','python3-asyncio','python3-cryptography','python3-dbus-fast']
+packages=['python3-light','python3-asyncio','python3-cryptodomex','python3-pynacl','python3-dbus-fast']
 with tempfile.TemporaryDirectory() as temporary:
     temp=Path(temporary)
     tree=temp/'rootfs'
