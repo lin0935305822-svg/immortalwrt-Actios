@@ -31,14 +31,14 @@ if command -v uci >/dev/null 2>&1 && [ -f /etc/config/system ]; then
     uci commit system >/dev/null 2>&1 || true
 fi
 
-# 5. 确保蓝牙 SPP 与 A30M RFCOMM 绑定服务启用
+# 5. 启用蓝牙基础服务；RFCOMM 连接由手机显式发起，不在启动时重试。
 chmod 0755 /usr/bin/bluetooth_spp_manager.sh /usr/bin/rfcomm_a30m_bind.sh /etc/init.d/bluetooth_spp_service /etc/init.d/rfcomm_a30m /usr/bin/obdclaw_local_control_setup.sh /etc/init.d/obdclaw_local_control 2>/dev/null || true
 chmod 0755 /www/cgi-bin/obdclaw-410.cgi /www/cgi-bin/obdclaw-runner.cgi 2>/dev/null || true
 if [ -f /etc/init.d/bluetooth_spp_service ]; then
     /etc/init.d/bluetooth_spp_service enable >/dev/null 2>&1 || true
 fi
 if [ -f /etc/init.d/rfcomm_a30m ]; then
-    /etc/init.d/rfcomm_a30m enable >/dev/null 2>&1 || true
+    /etc/init.d/rfcomm_a30m disable >/dev/null 2>&1 || true
 fi
 
 # The development Runner deployer uses the stock Dropbear transport only on
@@ -66,11 +66,23 @@ if [ -f /etc/init.d/obdclaw_uhttpd_watchdog ]; then
     /etc/init.d/obdclaw_uhttpd_watchdog start >/dev/null 2>&1 || true
 fi
 
-# 6. 开机自动将只读的诊断核心拷贝到内存临时路径 /tmp/obdclaw-runner
-if [ -d /usr/share/obdclaw-runner ]; then
+# 6. Programs stay on persistent storage. Only handoff links/state live in tmpfs.
+if [ -L /overlay/obdclaw/runtime/current ]; then
+    if [ -x /usr/bin/obdclaw_runtime_prepare.sh ]; then
+        /usr/bin/obdclaw_runtime_prepare.sh || logger -t obdclaw_runtime 'Persistent runtime preparation failed; no RAM copy attempted.'
+    else
+        logger -t obdclaw_runtime 'Persistent runtime helper is unavailable; no RAM copy attempted.'
+    fi
+elif [ -d /usr/share/obdclaw-runner ]; then
     mkdir -p /tmp/obdclaw-runner
-    cp -r /usr/share/obdclaw-runner/* /tmp/obdclaw-runner/ 2>/dev/null || true
-    chmod -R 0755 /tmp/obdclaw-runner/bin/ 2>/dev/null || true
+    for name in bin lib resources vehicles android-runtime bundle_manifest.json; do
+        [ -e "/usr/share/obdclaw-runner/$name" ] || continue
+        if [ -e "/tmp/obdclaw-runner/$name" ] && [ ! -L "/tmp/obdclaw-runner/$name" ]; then
+            logger -t obdclaw_runtime "runtime-layout-conflict:$name; leaving existing files intact"
+            continue
+        fi
+        ln -snf "/usr/share/obdclaw-runner/$name" "/tmp/obdclaw-runner/$name"
+    done
 fi
 
 exit 0

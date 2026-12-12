@@ -1,0 +1,7 @@
+#!/bin/sh
+set -eu
+
+if [ -x /etc/init.d/obdclaw_phone_authority_console ]; then
+    /etc/init.d/obdclaw_phone_authority_console enable
+    /etc/init.d/obdclaw_phone_authority_console start
+fi

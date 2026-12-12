@@ -18,4 +18,19 @@ rm -rf "$temp/openwrt/scripts"
     /bin/sh "$gate" --control-root "$control_root" --rootfs-root .
 )
 
+syntax_fixture="$temp/openwrt/files/usr/bin/svci-syntax-regression"
+for failure in malformed crlf; do
+    case "$failure" in
+        malformed) printf '#!/bin/sh\nif true; then\n' > "$syntax_fixture" ;;
+        crlf) printf '#!/bin/sh\r\nexit 0\r\n' > "$syntax_fixture" ;;
+    esac
+    chmod 0755 "$syntax_fixture"
+    if /bin/sh "$gate" --control-root "$control_root" --rootfs-root "$temp/openwrt" > "$temp/syntax-result" 2>&1; then
+        echo "Source gate accepted a $failure custom runtime script" >&2
+        exit 1
+    fi
+    grep -Fq 'custom shell script failed syntax validation' "$temp/syntax-result"
+done
+rm -f "$syntax_fixture"
+
 echo 'SVCI UFI003 staged source release gate passed.'

@@ -1,5 +1,6 @@
 config bluetooth_a30m 'settings'
-	option enabled '1'
+# Phone settings own explicit connection attempts. Do not retry at boot.
+	option enabled '0'
 	option target_mac 'C4:65:4D:9D:09:34'
 	option rfcomm_dev '0'
 # The RFCOMM service channel is discovered from the peer's SPP SDP record

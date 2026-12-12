@@ -42,6 +42,26 @@ verify_all_custom_scripts_executable() {
             echo "custom script is not executable: $non_executable" >&2
             exit 1
         }
+        # Permissions alone do not make a Windows-edited script runnable.
+        # Parse the actual staged bytes, including extensionless init scripts.
+        find "$directory" -type f -exec /bin/sh -c '
+            for script do
+                IFS= read -r header < "$script" || true
+                case "$header" in
+                    "#!/bin/sh"*)
+                        cr=$(printf "\r")
+                        if grep -q "$cr" "$script"; then
+                            echo "CRLF/CR in custom shell script: $script" >&2
+                            exit 1
+                        fi
+                        /bin/sh -n "$script" || exit 1
+                        ;;
+                esac
+            done
+        ' syntax-check {} + || {
+            echo "custom shell script failed syntax validation in $directory" >&2
+            exit 1
+        }
     done
 }
 
@@ -53,6 +73,7 @@ if [ -f config/ufi003.config ]; then
     require_config_once 'CONFIG_PACKAGE_bluez-utils=y'
     require_config_once 'CONFIG_PACKAGE_bluez-libs=y'
     require_config_once 'CONFIG_PACKAGE_dbus=y'
+    require_config_once 'CONFIG_PACKAGE_avahi-nodbus-daemon=y'
     require_config_once 'CONFIG_PACKAGE_uhttpd=y'
     require_config_once 'CONFIG_PACKAGE_libuhttpd-openssl=y'
     require_config_once 'CONFIG_PACKAGE_openssl-util=y'
@@ -69,6 +90,8 @@ require_file files/usr/bin/bluetooth_spp_manager.sh
 require_file files/usr/bin/rfcomm_a30m_bind.sh
 require_file files/usr/bin/obdclaw_bt_coex_test.sh
 require_file files/usr/bin/usb_console_debug.sh
+require_file files/usr/bin/obdclaw_phone_authority.sh
+require_file files/usr/bin/obdclaw_phone_authority_console.sh
 require_file files/usr/bin/sta_dhcp_recover.sh
 require_file files/usr/bin/obdclaw_local_control_setup.sh
 require_file files/usr/bin/obdclaw_runner_authority_install.sh
@@ -77,20 +100,31 @@ require_file files/www/cgi-bin/obdclaw-control.cgi
 require_file files/www/cgi-bin/obdclaw-runner.cgi
 require_file files/www/cgi-bin/obdclaw-ui-contract.sh
 require_file files/www/cgi-bin/obdclaw-ui-json.awk
+require_exec files/usr/bin/obdclaw_vci_manage.sh
+require_exec files/usr/bin/obdclaw_runtime_prepare.sh
+require_exec files/etc/init.d/obdclaw_runtime_prepare
 require_file files/etc/config/uhttpd
 require_file files/etc/config/wireless
 require_file files/etc/config/network
+require_file files/etc/avahi/services/obdclaw.service
+require_exec files/usr/bin/svci-set-sta-hotspot
+grep -Fq '<type>_obdclaw._tcp</type>' files/etc/avahi/services/obdclaw.service
+grep -Fq '<port>8443</port>' files/etc/avahi/services/obdclaw.service
 require_file files/etc/config/dropbear
 require_file files/etc/uci-defaults/92-obdclaw-tls-firewall
 
 require_exec files/etc/init.d/obdclaw_led_status
 require_exec files/etc/init.d/usb_acm_console
+require_exec files/etc/init.d/obdclaw_phone_authority_console
+require_exec files/etc/uci-defaults/98-obdclaw-phone-authority
 require_exec files/etc/init.d/bluetooth_spp_service
 require_exec files/etc/init.d/rfcomm_a30m
 require_exec files/usr/sbin/obdclaw_led_status
 require_exec files/usr/bin/bluetooth_spp_manager.sh
 require_exec files/usr/bin/rfcomm_a30m_bind.sh
 require_exec files/usr/bin/usb_console_debug.sh
+require_exec files/usr/bin/obdclaw_phone_authority.sh
+require_exec files/usr/bin/obdclaw_phone_authority_console.sh
 require_exec files/usr/bin/sta_dhcp_recover.sh
 require_exec files/etc/init.d/sta_dhcp_recover
 require_exec files/etc/init.d/obdclaw_local_control
@@ -107,6 +141,8 @@ grep -Fq 'set_timer "$red" 120 120' files/usr/sbin/obdclaw_led_status
 grep -Fq 'set_timer "$blue" 120 120' files/usr/sbin/obdclaw_led_status
 grep -Fq 'set_timer "$blue" 1000 1000' files/usr/sbin/obdclaw_led_status
 /bin/sh "$control_root/scripts/verify_ufi003_sta_profile.sh" --rootfs-root .
+/bin/sh "$control_root/scripts/verify_ufi003_sta_recovery.sh" --control-root "$control_root" --rootfs-root files
+/bin/sh "$control_root/scripts/verify_ufi003_vci_boot_policy.sh" --rootfs-root files
 grep -Fq 'modprobe btqca' files/usr/bin/bluetooth_spp_manager.sh
 grep -Fq 'modprobe btqcomsmd' files/usr/bin/bluetooth_spp_manager.sh
 grep -Fq '/etc/init.d/bluetoothd start' files/usr/bin/bluetooth_spp_manager.sh
@@ -125,15 +161,15 @@ grep -Fq 'sta status' files/usr/bin/usb_console_debug.sh
 grep -Fq 'sta status rc=' files/usr/bin/usb_console_debug.sh
 grep -Fq "INTERFACE='wifi_sta'" files/usr/bin/sta_dhcp_recover.sh
 grep -Fq "WIRELESS_DEVICE='phy0-sta0'" files/usr/bin/sta_dhcp_recover.sh
-grep -Fq 'MAX_WAIT_SECONDS=45' files/usr/bin/sta_dhcp_recover.sh
+grep -Fq 'DHCP_SETTLE_SECONDS=45' files/usr/bin/sta_dhcp_recover.sh
+grep -Fq 'AUTH_SETTLE_SECONDS=60' files/usr/bin/sta_dhcp_recover.sh
+grep -Fq 'RENEW_INTERVAL_SECONDS=45' files/usr/bin/sta_dhcp_recover.sh
+grep -Fq '/proc/uptime' files/usr/bin/sta_dhcp_recover.sh
+grep -Fq 'while :' files/usr/bin/sta_dhcp_recover.sh
 grep -Fq 'ubus call "network.interface.$INTERFACE" renew' files/usr/bin/sta_dhcp_recover.sh
-grep -Fq 'no further retries this boot' files/usr/bin/sta_dhcp_recover.sh
+grep -Fq "link_state='unknown'" files/usr/bin/sta_dhcp_recover.sh
 if grep -Eq '(^|[^[:alnum:]_])wifi[[:space:]]+(down|reload)|ifdown' files/usr/bin/sta_dhcp_recover.sh; then
     echo 'STA recovery must not tear down a wireless interface' >&2
-    exit 1
-fi
-if grep -Eq 'respawn|procd_' files/etc/init.d/sta_dhcp_recover; then
-    echo 'STA recovery init service must be one-shot and must not respawn' >&2
     exit 1
 fi
 grep -Fq 'vci target=' files/usr/bin/usb_console_debug.sh
@@ -146,7 +182,10 @@ if grep -Eq '^[[:space:]]*(list|option)[[:space:]]+listen_http[[:space:]]' files
 fi
 grep -Fq 'replayed-token' files/www/cgi-bin/obdclaw-control.cgi
 grep -Fq 'unsupported-action' files/www/cgi-bin/obdclaw-control.cgi
-grep -Fq 'deviceId=*' files/www/cgi-bin/obdclaw-runner.cgi
+grep -Fq 'form_field deviceId' files/www/cgi-bin/obdclaw-runner.cgi
+grep -Fq 'PHONE_CHALLENGE' files/www/cgi-bin/obdclaw-runner.cgi
+grep -Fq 'PHONE_PAIR_REQUEST' files/www/cgi-bin/obdclaw-runner.cgi
+grep -Fq 'phone-approval-required' files/www/cgi-bin/obdclaw-runner.cgi
 grep -Fq 'wrong-device' files/www/cgi-bin/obdclaw-runner.cgi
 grep -Fq "tr -d '-' </proc/sys/kernel/random/uuid" files/www/cgi-bin/obdclaw-runner.cgi
 grep -Fq 'capture_native_frame' files/www/cgi-bin/obdclaw-runner.cgi
@@ -181,9 +220,14 @@ if grep -Eq 'dropbear\.@dropbear\[0\]\.(DirectInterface|Interface)' files/etc/uc
     echo 'Dropbear must not bind directly to wifi_sta' >&2
     exit 1
 fi
-grep -Fq "firewall.obdclaw_tls_control.src_ip='192.168.0.0/24'" files/etc/uci-defaults/92-obdclaw-tls-firewall
+if grep -Fq 'firewall.obdclaw_tls_control.src_ip=' files/etc/uci-defaults/92-obdclaw-tls-firewall; then
+    echo 'TLS control must accept the current STA DHCP subnet' >&2
+    exit 1
+fi
 grep -Fq "firewall.obdclaw_tls_control.dest_port='8443'" files/etc/uci-defaults/92-obdclaw-tls-firewall
 grep -Fq "firewall.obdclaw_tls_control.target='ACCEPT'" files/etc/uci-defaults/92-obdclaw-tls-firewall
+grep -Fq "firewall.obdclaw_mdns.src='wifi_sta'" files/etc/uci-defaults/92-obdclaw-tls-firewall
+grep -Fq "firewall.obdclaw_mdns.dest_port='5353'" files/etc/uci-defaults/92-obdclaw-tls-firewall
 
 if grep -Eq 'hciattach|ttyHS0|ttyMSM1|ttyS1' files/usr/bin/bluetooth_spp_manager.sh; then
     echo 'forbidden UART Bluetooth fallback found' >&2

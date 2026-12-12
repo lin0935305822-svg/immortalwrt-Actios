@@ -58,7 +58,7 @@ env:
   DIY_P2_SH: diy-part2.sh
   UPLOAD_BIN_DIR: false
   UPLOAD_FIRMWARE: true
-  UPLOAD_RELEASE: true
+  UPLOAD_RELEASE: false # Unaccepted UFI003 candidate: keep artifact in Actions only.
   TZ: Asia/Shanghai
 
 jobs:
@@ -163,6 +163,11 @@ jobs:
         fi
         ln -sf /mnt/openwrt $GITHUB_WORKSPACE/openwrt
 
+
+    - name: Apply UFI003 WCN36xx scan band fix
+      if: ${{ inputs.profile == 'ufi003' }}
+      run: |
+        /bin/sh "$GITHUB_WORKSPACE/scripts/apply_ufi003_wcn36xx_fix.sh" "$GITHUB_WORKSPACE/openwrt"
 
     - name: Stage custom rootfs files
       run: |
@@ -345,6 +350,15 @@ jobs:
         [ -s DEVICE_NAME ] && echo "DEVICE_NAME=_$(cat DEVICE_NAME)" >> $GITHUB_ENV
         echo "FILE_DATE=_$(date +"%Y%m%d%H%M")" >> $GITHUB_ENV
 
+    - name: Verify compiled UFI003 WCN36xx source
+      if: inputs.profile == 'ufi003' && steps.compile.outputs.status == 'success'
+      run: |
+        set -eu
+        source="$(find openwrt/build_dir -type f -path '*/backports-6.18.26/drivers/net/wireless/ath/wcn36xx/txrx.c' -print)"
+        test -n "$source"
+        test "$(printf '%s\n' "$source" | wc -l)" -eq 1
+        python3 scripts/test_wcn36xx_scan_band_guard.py --root . --prepared-source "$source"
+
     - name: Verify final UFI003 rootfs contract
       if: steps.compile.outputs.status == 'success' && github.event.inputs.profile == 'ufi003'
       run: |
@@ -363,6 +377,8 @@ jobs:
         trap 'rm -f "$image_sparse" "$image_raw"' EXIT
         gzip -cd "$image_gz" > "$image_sparse"
         simg2img "$image_sparse" "$image_raw"
+        /bin/sh "$GITHUB_WORKSPACE/scripts/verify_ufi003_sta_recovery.sh" \
+          --control-root "$GITHUB_WORKSPACE" --rootfs-image "$image_raw"
         require_rootfs_exec() {
           path="$1"
           stat_output="$(debugfs -R "stat $path" "$image_raw" 2>&1)" || {

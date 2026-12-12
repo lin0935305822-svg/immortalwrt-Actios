@@ -1,0 +1,4 @@
+#!/bin/sh /etc/rc.common
+# Only restore immutable program paths; no VCI or diagnosis starts at boot.
+START=98
+start() { /usr/bin/obdclaw_runtime_prepare.sh; }

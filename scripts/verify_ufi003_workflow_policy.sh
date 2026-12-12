@@ -22,6 +22,12 @@ if grep -R -n -E '(^|[[:space:]])(sudo[[:space:]]+)?timedatectl[[:space:]]+set-t
     exit 1
 fi
 
+require_text 'Apply UFI003 WCN36xx scan band fix'
+require_text 'Verify compiled UFI003 WCN36xx source'
+require_text 'scripts/apply_ufi003_wcn36xx_fix.sh'
+require_text '--prepared-source'
+require_text 'verify_ufi003_sta_recovery.sh'
+require_text '--rootfs-image "$image_raw"'
 require_text 'TZ: Asia/Shanghai'
 require_text '/bin/sh ./scripts/run_ufi003_preflight.sh .'
 require_text '--control-root "$GITHUB_WORKSPACE"'
@@ -34,11 +40,16 @@ require_text 'FLASH_PACKAGE_SHA256'
 
 for script in \
     './scripts/verify_ufi003_workflow_policy.sh .' \
+    './scripts/test_wcn36xx_scan_band_guard.sh .' \
+    './scripts/test_sta_dhcp_recover.sh .' \
+    './scripts/test_ufi003_sta_recovery_gate.py --root .' \
     './scripts/verify_ufi003_config_consistency.sh config/ufi003.config' \
     './scripts/test_rfcomm_a30m_bluez_readiness.sh .' \
+    './scripts/test_ufi003_vci_boot_policy.sh .' \
     './scripts/test_ufi003_dropbear_startup.sh .' \
     './scripts/test_obdclaw_local_control.sh .' \
     './scripts/test_obdclaw_runner_auth.sh .' \
+    './scripts/test_obdclaw_phone_authority_console.sh .' \
     './scripts/test_obdclaw_runner_authority_install.sh .' \
     './scripts/test_svci_ufi003_source_stage.sh .' \
     './scripts/verify_svci_ufi003_release.sh .'; do
