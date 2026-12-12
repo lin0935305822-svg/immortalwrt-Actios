@@ -6,6 +6,13 @@ root="${1:-.}"
 cd "$root"
 
 /bin/sh ./scripts/verify_ufi003_workflow_policy.sh .
+for diy_script in diy-part1.sh diy-part2.sh; do
+    if LC_ALL=C grep -q "$(printf '\r')" "$diy_script"; then
+        echo "CRLF/CR in workflow DIY script: $diy_script" >&2
+        exit 1
+    fi
+    /bin/bash -n "$diy_script"
+done
 python3 ./scripts/test_ufi003_candidate_workflow.py --root .
 /bin/sh ./scripts/test_wcn36xx_scan_band_guard.sh .
 python3 ./scripts/test_ufi003_taskset_image.py
