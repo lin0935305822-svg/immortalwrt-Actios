@@ -137,7 +137,7 @@ new_session_id() {
     fi
     # Keeps host-side CGI regression tests runnable without weakening OpenWrt's
     # normal kernel UUID path.
-    od -An -N16 -tx1 /dev/urandom 2>/dev/null | tr -d ' \n'
+    openssl rand -hex 16 2>/dev/null
 }
 
 wifi_state() { ubus call network.interface.wifi_sta status 2>/dev/null | grep -q '"up": true' && printf up || printf down; }
@@ -321,8 +321,9 @@ if [ "$action" = PHONE_CHALLENGE ]; then
     valid_fingerprint "$requested_fingerprint" || reply '{"ok":false,"error":"malformed-phone"}'
     mkdir -p "$SESSION_DIR" "$PHONE_CHALLENGE_DIR"
     if load_phone_key "$requested_public_key" "$requested_fingerprint"; then
-        challenge="$(od -An -N24 -tx1 /dev/urandom 2>/dev/null | tr -d ' \n')"
-        valid_hash "$(printf '%s' "$challenge" | sha256sum | awk '{print $1}')" || reply '{"ok":false,"error":"challenge-unavailable"}'
+        challenge="$(openssl rand -hex 24 2>/dev/null)" || reply '{"ok":false,"error":"challenge-unavailable"}'
+        case "$challenge" in ''|*[!0-9a-f]*) reply '{"ok":false,"error":"challenge-unavailable"}';; esac
+        [ "${#challenge}" -eq 48 ] || reply '{"ok":false,"error":"challenge-unavailable"}'
         now="$(auth_now)"; valid_number "$now" || reply '{"ok":false,"error":"authorization-clock-unavailable"}'
         printf '%s\n%s\n' "$challenge" "$now" >"$PHONE_CHALLENGE_DIR/$requested_fingerprint.tmp.$$"
         chmod 0600 "$PHONE_CHALLENGE_DIR/$requested_fingerprint.tmp.$$"

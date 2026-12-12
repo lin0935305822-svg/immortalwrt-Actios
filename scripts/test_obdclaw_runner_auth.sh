@@ -39,6 +39,12 @@ open_session() {
 
 response="$(call "deviceId=$device&action=OPEN_SESSION")"
 printf '%s' "$response" | grep -Fq '"error":"malformed-phone"'
+mkdir -p "$tmp/no-od"
+printf '#!/bin/sh\nexit 127\n' >"$tmp/no-od/od"
+chmod 700 "$tmp/no-od/od"
+challenge_response="$(PATH="$tmp/no-od:$PATH" call "fingerprint=$fingerprint&publicKeyBase64=$public_key&action=PHONE_CHALLENGE")"
+challenge="$(printf '%s' "$challenge_response" | sed -n 's/.*"challenge":"\([0-9a-f]*\)".*/\1/p')"
+[ "${#challenge}" -eq 48 ] || { printf 'challenge requires unavailable od: %s\n' "$challenge_response" >&2; exit 1; }
 challenge_response="$(call "fingerprint=$fingerprint&publicKeyBase64=$public_key&action=PHONE_CHALLENGE")"
 challenge="$(printf '%s' "$challenge_response" | sed -n 's/.*"challenge":"\([0-9a-f]*\)".*/\1/p')"
 printf 'PAIR|%s|%s|%s' "$device" "$fingerprint" "$challenge" |
