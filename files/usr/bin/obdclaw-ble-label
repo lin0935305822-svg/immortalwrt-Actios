@@ -1,0 +1,14 @@
+#!/usr/bin/python3
+"""Factory-only label export. Contains a secret. Never include in build logs."""
+import json
+from pathlib import Path
+import sys
+sys.path.insert(0, '/usr/lib')
+from svci_ble_protocol import certificate_sha256
+
+print(json.dumps({
+    'v': 1,
+    'deviceId': Path('/overlay/obdclaw/local-control/device_id').read_text().strip(),
+    'certificateSha256': certificate_sha256(Path('/etc/uhttpd.crt').read_bytes()),
+    'setupCode': Path('/overlay/obdclaw/ble-provision/setup-code').read_text().strip()
+}))

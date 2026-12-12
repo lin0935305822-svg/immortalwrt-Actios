@@ -73,6 +73,13 @@ if [ -f config/ufi003.config ]; then
     require_config_once 'CONFIG_PACKAGE_bluez-utils=y'
     require_config_once 'CONFIG_PACKAGE_bluez-libs=y'
     require_config_once 'CONFIG_PACKAGE_dbus=y'
+    require_config_once 'CONFIG_PACKAGE_python3-light=y'
+    require_config_once 'CONFIG_PACKAGE_python3-asyncio=y'
+    require_config_once 'CONFIG_PACKAGE_python3-cryptodomex=y'
+    require_config_once 'CONFIG_PACKAGE_python3-pynacl=y'
+    ! tr -d '\r' < config/ufi003.config | grep -Fx 'CONFIG_PACKAGE_python3-cryptography=y'
+    require_config_once 'CONFIG_PACKAGE_python3-dbus-fast=y'
+    require_config_once 'CONFIG_PACKAGE_python3-logging=y'
     require_config_once 'CONFIG_PACKAGE_avahi-nodbus-daemon=y'
     require_config_once 'CONFIG_PACKAGE_uhttpd=y'
     require_config_once 'CONFIG_PACKAGE_libuhttpd-openssl=y'
@@ -90,24 +97,23 @@ require_file files/usr/bin/bluetooth_spp_manager.sh
 require_file files/usr/bin/rfcomm_a30m_bind.sh
 require_file files/usr/bin/obdclaw_bt_coex_test.sh
 require_file files/usr/bin/usb_console_debug.sh
-require_file files/usr/bin/obdclaw_phone_authority.sh
-require_file files/usr/bin/obdclaw_phone_authority_console.sh
 require_file files/usr/bin/sta_dhcp_recover.sh
 require_file files/usr/bin/obdclaw_local_control_setup.sh
 require_file files/usr/bin/obdclaw_runner_authority_install.sh
 require_file files/www/cgi-bin/obdclaw-device-identity.cgi
 require_file files/www/cgi-bin/obdclaw-control.cgi
 require_file files/www/cgi-bin/obdclaw-runner.cgi
-require_file files/www/cgi-bin/obdclaw-ui-contract.sh
-require_file files/www/cgi-bin/obdclaw-ui-json.awk
-require_exec files/usr/bin/obdclaw_vci_manage.sh
-require_exec files/usr/bin/obdclaw_runtime_prepare.sh
-require_exec files/etc/init.d/obdclaw_runtime_prepare
 require_file files/etc/config/uhttpd
 require_file files/etc/config/wireless
 require_file files/etc/config/network
 require_file files/etc/avahi/services/obdclaw.service
 require_exec files/usr/bin/svci-set-sta-hotspot
+require_exec files/usr/bin/obdclaw_ble_provision
+require_exec files/usr/bin/obdclaw-ble-label
+require_exec files/usr/bin/obdclaw-ble-capability
+require_exec files/etc/init.d/obdclaw_ble_provision
+require_file files/usr/lib/svci_sta_profile.py
+require_file files/usr/lib/svci_ble_protocol.py
 grep -Fq '<type>_obdclaw._tcp</type>' files/etc/avahi/services/obdclaw.service
 grep -Fq '<port>8443</port>' files/etc/avahi/services/obdclaw.service
 require_file files/etc/config/dropbear
@@ -115,16 +121,12 @@ require_file files/etc/uci-defaults/92-obdclaw-tls-firewall
 
 require_exec files/etc/init.d/obdclaw_led_status
 require_exec files/etc/init.d/usb_acm_console
-require_exec files/etc/init.d/obdclaw_phone_authority_console
-require_exec files/etc/uci-defaults/98-obdclaw-phone-authority
 require_exec files/etc/init.d/bluetooth_spp_service
 require_exec files/etc/init.d/rfcomm_a30m
 require_exec files/usr/sbin/obdclaw_led_status
 require_exec files/usr/bin/bluetooth_spp_manager.sh
 require_exec files/usr/bin/rfcomm_a30m_bind.sh
 require_exec files/usr/bin/usb_console_debug.sh
-require_exec files/usr/bin/obdclaw_phone_authority.sh
-require_exec files/usr/bin/obdclaw_phone_authority_console.sh
 require_exec files/usr/bin/sta_dhcp_recover.sh
 require_exec files/etc/init.d/sta_dhcp_recover
 require_exec files/etc/init.d/obdclaw_local_control
@@ -244,5 +246,7 @@ if grep -Fq 'ifdown wifi_sta' files/usr/bin/obdclaw_bt_coex_test.sh; then
     echo 'forbidden Wi-Fi STA teardown found' >&2
     exit 1
 fi
+
+/bin/sh "$control_root/scripts/verify_ble_provision.sh" --control-root "$control_root" --rootfs-root files
 
 echo 'SVCI UFI003 source release gate passed.'
