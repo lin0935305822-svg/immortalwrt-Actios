@@ -13,7 +13,8 @@ safe_id(){ case "$1" in ''|*[!A-Za-z0-9_-]*)return 1;;esac;[ "${#1}" -le 128 ]; 
 safe_relative(){ case "$1" in ''|/*|*..*|*[!A-Za-z0-9_./-]*)return 1;;esac;[ "${#1}" -le 256 ]; }
 v2_positive(){ case "$1" in ''|0*|*[!0-9]*)return 1;;esac;[ "${#1}" -le 16 ]; }
 load_v2_candidate(){
-    v2_registry="$candidates/obd-v2.record"
+    candidate_package OBD || return 1
+    v2_registry="$candidate_dir/obd-v2.record"
     [ -x "$v2_controller" ] && [ -f "$v2_registry" ] && [ ! -L "$v2_registry" ] || return 1
     case "$(stat -c '%u:%a' "$v2_registry" 2>/dev/null)" in 0:400|0:600) ;; *) return 1;; esac
     [ "$(wc -c <"$v2_registry")" -le 256 ] || return 1
@@ -29,7 +30,9 @@ load_v2_candidate(){
     [ "$v2_serial" -le 9007199254740991 ] && [ "$v2_size" -ge 73 ] && [ "$v2_size" -le 281543696121896 ] || return 1
     case "$v2_sha" in *[!a-f0-9]*) return 1;; esac
     [ "${#v2_sha}" -eq 64 ] || return 1
-    "$v2_controller" ready "$v2_asset" "$v2_serial" "$v2_size" "$v2_sha" >/dev/null 2>&1
+    [ "$candidate_target" = OBD/OBD/V10.12 ] &&
+        [ "$candidate_resource" = OBD/OBD/V10.12/EN_DATA.emdb ] || return 1
+    "$v2_controller" ready "$candidate_dir" "$v2_asset" "$v2_serial" "$v2_size" "$v2_sha" >/dev/null 2>&1
 }
 load_package(){
     [ -s "$base/bundle_manifest.json" ] && [ -x "$base/bin/launch_real_package_runner.sh" ] || fail runtime-missing
@@ -60,7 +63,9 @@ candidate_package(){
     candidate_dir="$candidates/$candidate_stage"
     [ -f "$candidate_dir/checksums.sha256" ] && [ -f "$candidate_dir/verified.sha256" ] &&
         [ "$(cat "$candidate_dir/verified.sha256")" = "$candidate_digest" ] &&
+        [ "$(sha256sum "$candidate_dir/checksums.sha256" | cut -d ' ' -f 1)" = "$candidate_digest" ] &&
         [ -s "$candidate_dir/$candidate_target/libscan.so" ] &&
+        [ "$(sha256sum "$candidate_dir/$candidate_target/libscan.so" | cut -d ' ' -f 1)" = "$candidate_so_digest" ] &&
         [ -x "$candidates/launch_selected_vehicle_runner.sh" ] || return 1
 }
 kill_tree() (
@@ -88,7 +93,8 @@ if [ "$action" = start-v2 ] || [ "$action" = menu-verify-v2 ]; then
     fi
     # Controller rechecks authorization and owns the existing diagnostic lock
     # before returning pending. It must service the lease outside the CGI.
-    exec "$v2_controller" "$action" "$sid" "$v2_asset" "$v2_serial" "$v2_size" "$v2_sha" "$lock"
+    OBDCLAW_EMDB_V2_BUNDLE="$candidate_dir" \
+        exec "$v2_controller" "$action" "$sid" "$v2_asset" "$v2_serial" "$v2_size" "$v2_sha" "$lock"
 fi
 if [ "$action" = supervise ];then
     safe_id "$sid" || exit 2
@@ -111,6 +117,7 @@ case "$action" in
             [ -f "$registry" ] || continue
             alias_id="${registry##*/}"
             [ "$alias_id" != "$package_id" ] || continue
+            [ "$alias_id" != OBD ] || continue
             candidate_package "$alias_id" || continue
             printf ',{"id":"%s","version":"%s","launchable":true,"resourcePath":"%s"}' "$alias_id" "$candidate_version" "$candidate_resource"
         done
@@ -141,8 +148,6 @@ if [ "$action" = menu-verify ] && [ "$requested_package" = "$package_id" ];then
 fi
 if [ "$requested_package" != "$package_id" ];then
     candidate_package "$requested_package" || fail package-not-installed
-    [ "$(sha256sum "$candidate_dir/checksums.sha256" | cut -d ' ' -f 1)" = "$candidate_digest" ] || fail package-integrity-failed
-    [ "$(sha256sum "$candidate_dir/$candidate_target/libscan.so" | cut -d ' ' -f 1)" = "$candidate_so_digest" ] || fail package-integrity-failed
     export CLOUD_DIAG_SELECTED_VEHICLE_DIR="$candidate_dir/$candidate_target"
     export CLOUD_DIAG_SELECTED_LAUNCHER="$candidates/launch_selected_vehicle_runner.sh"
     package_id="$requested_package"

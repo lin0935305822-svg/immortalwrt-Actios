@@ -27,6 +27,7 @@ python3 ./scripts/test_ufi003_sta_recovery_gate.py --root .
 /bin/sh ./scripts/test_obdclaw_local_control_setup.sh .
 /bin/sh ./scripts/test_obdclaw_runner_auth.sh .
 /bin/sh ./scripts/test_obdclaw_runner_authority_install.sh .
+python3 ./tests/test_emdb_v2_control.py
 /bin/sh ./scripts/test_svci_ufi003_source_stage.sh .
 /bin/sh ./scripts/verify_svci_ufi003_release.sh .
 

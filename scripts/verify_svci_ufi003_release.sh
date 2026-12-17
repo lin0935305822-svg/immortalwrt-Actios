@@ -112,6 +112,8 @@ require_exec files/usr/bin/obdclaw_ble_provision
 require_exec files/usr/bin/obdclaw-ble-label
 require_exec files/usr/bin/obdclaw-ble-capability
 require_exec files/etc/init.d/obdclaw_ble_provision
+require_file files/usr/libexec/obdclaw_emdb_v2_control.py
+require_exec files/usr/libexec/obdclaw-emdb-v2-control
 require_file files/usr/lib/svci_sta_profile.py
 require_file files/usr/lib/svci_ble_protocol.py
 grep -Fq '<type>_obdclaw._tcp</type>' files/etc/avahi/services/obdclaw.service
