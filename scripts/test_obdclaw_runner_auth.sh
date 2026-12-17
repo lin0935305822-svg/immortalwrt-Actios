@@ -99,6 +99,77 @@ grep -Fq '"nativeSelection":1' "$tmp/native-ui-reply.json"
 response="$(call "deviceId=wrong-device&fingerprint=$fingerprint&challenge=000000000000000000000000000000000000000000000000&signatureBase64=AAAA&action=OPEN_SESSION")"
 printf '%s' "$response" | grep -Fq '"error":"wrong-device"'
 
+# Use the real CGI and starter with a controller that only records dispatch.
+mkdir -p "$tmp/v2-candidates" "$tmp/v2-bin" "$tmp/v2-runtime/bin" \
+    "$tmp/v2-runtime/vehicles/OBD/DG_OBD/V21.94" "$tmp/v2-runtime/tmp/mobile-resource"
+printf '%s\n' '{"vehicleVersionDir":"OBD/DG_OBD/V21.94"}' >"$tmp/v2-runtime/bundle_manifest.json"
+printf '#!/bin/sh\nexit 1\n' >"$tmp/v2-runtime/bin/launch_real_package_runner.sh"
+chmod 700 "$tmp/v2-runtime/bin/launch_real_package_runner.sh"
+printf '%s\n' fixture >"$tmp/v2-runtime/vehicles/OBD/DG_OBD/V21.94/libscan.so"
+sha="$(printf 'v2 fixture' | sha256sum | cut -d ' ' -f 1)"
+printf 'obdclaw.obd\n7\n3797458\n%s\n' "$sha" >"$tmp/v2-candidates/obd-v2.record"
+chmod 600 "$tmp/v2-candidates/obd-v2.record"
+cat >"$tmp/v2-bin/stat" <<'EOF'
+#!/bin/sh
+# Emulate root ownership on non-root CI. Keep file permissions real.
+if [ "$1" = -c ] && [ "$2" = '%u:%a' ] && [ "$3" = "$TEST_V2_REGISTRY" ]; then
+    printf '0:%s\n' "$(/usr/bin/stat -c %a "$3")"
+else
+    exec /usr/bin/stat "$@"
+fi
+EOF
+printf '#!/bin/sh\nprintf "rfcomm0: fixture channel 4 clean\\n"\n' >"$tmp/v2-bin/rfcomm"
+cat >"$tmp/v2-bin/control" <<'EOF'
+#!/bin/sh
+set -eu
+case "$1" in
+    ready) [ "$2" = obdclaw.obd ] && [ "$3" = 7 ];;
+    start-v2|menu-verify-v2)
+        [ "$#" -eq 7 ] && [ "$3" = obdclaw.obd ] && [ "$4" = 7 ]
+        printf '%s\n' "$1" >>"$TEST_V2_DISPATCH"
+        printf '{"ok":true,"pending":true}\n';;
+    *) exit 1;;
+esac
+EOF
+chmod 700 "$tmp/v2-bin/stat" "$tmp/v2-bin/rfcomm"
+call_v2() {
+    OBDCLAW_DIAGNOSTIC_STARTER="$root/files/usr/bin/obdclaw_local_diagnostic_start.sh" \
+    OBDCLAW_DIAGNOSTIC_BASE="$tmp/v2-runtime" OBDCLAW_VEHICLE_CANDIDATES="$tmp/v2-candidates" \
+    OBDCLAW_EMDB_V2_CONTROLLER="$tmp/v2-bin/control" TEST_V2_DISPATCH="$tmp/v2-dispatch" \
+    TEST_V2_REGISTRY="$tmp/v2-candidates/obd-v2.record" PATH="$tmp/v2-bin:$PATH" call "$1"
+}
+printf '%s\n' "$second_session" >"$tmp/v2-runtime/tmp/mobile-resource/active-session"
+fields='packageId=OBD&expectedTarget=OBD%2FOBD&expectedVersion=V10.12&expectedResourcePath=OBD%2FOBD%2FV10.12%2FEN_DATA.emdb&assetPackageId=obdclaw.obd&resourceId=obd.mdb.en_data&cipherPath=OBD-v7.emdb&cipherSize=3797458'
+v2="sessionId=$second_session&$fields&issueSerial=7&cipherSha256=$sha"
+response="$(call_v2 "sessionId=$second_session&action=PACKAGE_LIST")"
+printf '%s' "$response" | grep -Fq '"id":"DG_OBD"'
+case "$response" in *'"resourceIdentity"'*) exit 1;; esac
+response="$(call_v2 "$v2&action=START_MENU_VERIFY_V2")"
+printf '%s' "$response" | grep -Fq '"error":"v2-start-unavailable"'
+chmod 700 "$tmp/v2-bin/control"
+response="$(call_v2 "sessionId=$second_session&action=PACKAGE_LIST")"
+printf '%s' "$response" | grep -Fq "\"resourceIdentity\":{\"formatVersion\":2,\"packageId\":\"obdclaw.obd\",\"resourceId\":\"obd.mdb.en_data\",\"issueSerial\":7,\"size\":3797458,\"sha256\":\"$sha\"}"
+response="$(call_v2 "$v2&issueSerial=7&action=START_MENU_VERIFY_V2")"
+printf '%s' "$response" | grep -Fq '"error":"invalid-v2-selection"'
+response="$(call_v2 "sessionId=$second_session&$fields&issueSerial=6&cipherSha256=$sha&action=START_PACKAGE_V2")"
+printf '%s' "$response" | grep -Fq '"error":"package-selection-changed"'
+wrong_sha="$(printf 'wrong snapshot' | sha256sum | cut -d ' ' -f 1)"
+response="$(call_v2 "sessionId=$second_session&$fields&issueSerial=7&cipherSha256=$wrong_sha&action=START_MENU_VERIFY_V2")"
+printf '%s' "$response" | grep -Fq '"error":"package-selection-changed"'
+response="$(call_v2 "sessionId=$session&$fields&issueSerial=7&cipherSha256=$sha&action=START_MENU_VERIFY_V2")"
+printf '%s' "$response" | grep -Fq '"error":"stale-session"'
+response="$(call_v2 "sessionId=$second_session&packageId=OBD&action=START_PACKAGE")"
+printf '%s' "$response" | grep -Fq '"error":"v2-selection-required"'
+[ ! -e "$tmp/v2-dispatch" ]
+for action in START_PACKAGE_V2 START_MENU_VERIFY_V2; do
+    response="$(call_v2 "$v2&action=$action")"
+    printf '%s' "$response" | grep -Fq '"pending":true'
+done
+[ "$(cat "$tmp/v2-dispatch")" = "$(printf 'start-v2\nmenu-verify-v2\n')" ]
+chmod 644 "$tmp/v2-candidates/obd-v2.record"
+response="$(call_v2 "$v2&action=START_PACKAGE_V2")"
+printf '%s' "$response" | grep -Fq '"error":"v2-start-unavailable"'
+
 printf '#!/bin/sh\nprintf "1700001801\\n"\n' >"$clock"
 response="$(call "sessionId=$session&action=STATUS")"
 printf '%s' "$response" | grep -Fq '"ok":true'
@@ -118,6 +189,9 @@ OBDCLAW_CONTROL_STATE_DIR="$state" OBDCLAW_RUNNER_SESSION_DIR="$tmp/sessions" \
     "$authority" revoke "$fingerprint" | grep -Fq 'phone-revoked'
 response="$(call "sessionId=$session&action=STATUS")"
 printf '%s' "$response" | grep -Fq '"error":"unknown-session"'
+response="$(call_v2 "$v2&action=START_MENU_VERIFY_V2")"
+printf '%s' "$response" | grep -Fq '"error":"unknown-session"'
+[ "$(wc -l <"$tmp/v2-dispatch")" -eq 2 ]
 response="$(open_session)"
 printf '%s' "$response" | grep -Fq '"error":"phone-approval-required"'
 

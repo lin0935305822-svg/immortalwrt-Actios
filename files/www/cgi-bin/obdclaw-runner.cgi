@@ -66,6 +66,12 @@ form_field() {
     esac
     return 1
 }
+unique_form_field() {
+    case "&$body&" in
+        *"&$1="*"&$1="*) return 1;;
+    esac
+    form_field "$1"
+}
 load_phone_key() {
     phone_public_b64="$1"; phone_fingerprint="$2"
     valid_fingerprint "$phone_fingerprint" && safe_base64 "$phone_public_b64" || return 1
@@ -222,7 +228,7 @@ acquire_session_lock() {
         # UI replies and starts must get a turn among the phone's continuous
         # status and resource polls. A failed mkdir has run no action.
         case "$action" in
-            UI_SELECT|ACK_FRAME|START_PACKAGE|START_MENU_VERIFY|RESOURCE_REPLY) ;;
+            UI_SELECT|ACK_FRAME|START_PACKAGE|START_MENU_VERIFY|START_PACKAGE_V2|START_MENU_VERIFY_V2|RESOURCE_REPLY) ;;
             *) lock_dir=""; reply '{"ok":false,"error":"session-busy"}';;
         esac
         attempts=$((attempts + 1))
@@ -398,7 +404,7 @@ if [ "$action" = OPEN_SESSION ]; then
     reply "$(status_reply "$session_id")"
 fi
 
-case "$action" in STATUS|NEXT_FRAME|ACK_FRAME|REJECT_FRAME|CANCEL|UI_SELECT|RESOURCE_NEXT|RESOURCE_REPLY|VCI_CONNECT_BT|VCI_DISCONNECT|VCI_OPERATION|PACKAGE_LIST|START_PACKAGE|START_MENU_VERIFY) ;; *) reply '{"ok":false,"error":"malformed-request"}';; esac
+case "$action" in STATUS|NEXT_FRAME|ACK_FRAME|REJECT_FRAME|CANCEL|UI_SELECT|RESOURCE_NEXT|RESOURCE_REPLY|VCI_CONNECT_BT|VCI_DISCONNECT|VCI_OPERATION|PACKAGE_LIST|START_PACKAGE|START_MENU_VERIFY|START_PACKAGE_V2|START_MENU_VERIFY_V2) ;; *) reply '{"ok":false,"error":"malformed-request"}';; esac
 session_id="${body#sessionId=}"
 session_id="${session_id%%&*}"
 session_id="$(url_decode "$session_id")"
@@ -430,6 +436,34 @@ case "$action" in
             reply "$("$starter" menu-verify "$session_id" "$package_id" "$expected_target" "$expected_version")"
         fi
         reply "$("$starter" start "$session_id" "$package_id" "$expected_target" "$expected_version")"
+        ;;
+    START_PACKAGE_V2|START_MENU_VERIFY_V2)
+        [ "$content_length" -le 2048 ] || error_400 invalid-v2-selection
+        unique_form_field sessionId && [ "$field_value" = "$session_id" ] || error_400 invalid-v2-selection
+        unique_form_field action && [ "$field_value" = "$action" ] || error_400 invalid-v2-selection
+        unique_form_field packageId && [ "$field_value" = OBD ] || error_400 invalid-v2-selection
+        unique_form_field expectedTarget && [ "$field_value" = OBD/OBD ] || error_400 invalid-v2-selection
+        unique_form_field expectedVersion && [ "$field_value" = V10.12 ] || error_400 invalid-v2-selection
+        unique_form_field expectedResourcePath && [ "$field_value" = OBD/OBD/V10.12/EN_DATA.emdb ] || error_400 invalid-v2-selection
+        unique_form_field cipherPath && [ "$field_value" = OBD-v7.emdb ] || error_400 invalid-v2-selection
+        unique_form_field assetPackageId && asset_package_id="$field_value" || error_400 invalid-v2-selection
+        case "$asset_package_id" in ''|*[!a-z0-9_.]*) error_400 invalid-v2-selection;; esac
+        [ "${#asset_package_id}" -le 128 ] || error_400 invalid-v2-selection
+        unique_form_field resourceId && [ "$field_value" = obd.mdb.en_data ] || error_400 invalid-v2-selection
+        unique_form_field issueSerial && issue_serial="$field_value" && valid_number "$issue_serial" || error_400 invalid-v2-selection
+        unique_form_field cipherSize && cipher_size="$field_value" && valid_number "$cipher_size" || error_400 invalid-v2-selection
+        unique_form_field cipherSha256 && cipher_sha256="$field_value" && valid_hash "$cipher_sha256" || error_400 invalid-v2-selection
+        [ "${#issue_serial}" -le 16 ] && [ "${#cipher_size}" -le 16 ] || error_400 invalid-v2-selection
+        runner_health
+        [ "$runner_alive" != true ] || reply '{"ok":false,"error":"diagnosis-active"}'
+        starter="${OBDCLAW_DIAGNOSTIC_STARTER:-/usr/bin/obdclaw_local_diagnostic_start.sh}"
+        [ -x "$starter" ] || reply '{"ok":false,"error":"package-start-unavailable"}'
+        mode=start-v2
+        [ "$action" != START_MENU_VERIFY_V2 ] || mode=menu-verify-v2
+        response="$("$starter" "$mode" "$session_id" "$asset_package_id" "$issue_serial" "$cipher_size" "$cipher_sha256")" ||
+            reply '{"ok":false,"error":"v2-start-unavailable"}'
+        [ -n "$response" ] || reply '{"ok":false,"error":"v2-start-unavailable"}'
+        reply "$response"
         ;;
     VCI_CONNECT_BT|VCI_DISCONNECT|VCI_OPERATION)
         vci_helper="${OBDCLAW_VCI_MANAGER:-/usr/bin/obdclaw_vci_manage.sh}"

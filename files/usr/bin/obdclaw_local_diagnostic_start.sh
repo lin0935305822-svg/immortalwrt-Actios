@@ -7,9 +7,30 @@ runtime_root="${OBDCLAW_RUNTIME_ROOT:-/overlay/obdclaw/runtime}"
 sessions="${OBDCLAW_RUNNER_SESSION_DIR:-/tmp/obdclaw-runner-sessions}"
 lock="${OBDCLAW_DIAGNOSTIC_START_LOCK:-/tmp/obdclaw-diagnostic-start.lock}"
 candidates="${OBDCLAW_VEHICLE_CANDIDATES:-/overlay/obdclaw/vehicle-candidates}"
+v2_controller="${OBDCLAW_EMDB_V2_CONTROLLER:-/usr/libexec/obdclaw-emdb-v2-control}"
 fail(){ printf '{"ok":false,"error":"%s"}\n' "$1";exit 0; }
 safe_id(){ case "$1" in ''|*[!A-Za-z0-9_-]*)return 1;;esac;[ "${#1}" -le 128 ]; }
 safe_relative(){ case "$1" in ''|/*|*..*|*[!A-Za-z0-9_./-]*)return 1;;esac;[ "${#1}" -le 256 ]; }
+v2_positive(){ case "$1" in ''|0*|*[!0-9]*)return 1;;esac;[ "${#1}" -le 16 ]; }
+load_v2_candidate(){
+    v2_registry="$candidates/obd-v2.record"
+    [ -x "$v2_controller" ] && [ -f "$v2_registry" ] && [ ! -L "$v2_registry" ] || return 1
+    case "$(stat -c '%u:%a' "$v2_registry" 2>/dev/null)" in 0:400|0:600) ;; *) return 1;; esac
+    [ "$(wc -c <"$v2_registry")" -le 256 ] || return 1
+    {
+        IFS= read -r v2_asset && IFS= read -r v2_serial &&
+            IFS= read -r v2_size && IFS= read -r v2_sha || return 1
+        extra=""
+        if IFS= read -r extra || [ -n "$extra" ]; then return 1; fi
+    } <"$v2_registry"
+    printf '%s\n' "$v2_asset" | LC_ALL=C grep -Eq '^[a-z][a-z0-9_]*(\.[a-z0-9_]+)+$' || return 1
+    case "$v2_asset" in *xtool*|*autool*|*xt10*) return 1;; esac
+    [ "${#v2_asset}" -le 128 ] && v2_positive "$v2_serial" && v2_positive "$v2_size" || return 1
+    [ "$v2_serial" -le 9007199254740991 ] && [ "$v2_size" -ge 73 ] && [ "$v2_size" -le 281543696121896 ] || return 1
+    case "$v2_sha" in *[!a-f0-9]*) return 1;; esac
+    [ "${#v2_sha}" -eq 64 ] || return 1
+    "$v2_controller" ready "$v2_asset" "$v2_serial" "$v2_size" "$v2_sha" >/dev/null 2>&1
+}
 load_package(){
     [ -s "$base/bundle_manifest.json" ] && [ -x "$base/bin/launch_real_package_runner.sh" ] || fail runtime-missing
     version_dir="$(sed -n 's/.*"vehicleVersionDir"[[:space:]]*:[[:space:]]*"\([A-Za-z0-9_./-]*\)".*/\1/p' "$base/bundle_manifest.json")"
@@ -54,6 +75,21 @@ kill_tree() (
     kill -TERM "$parent" 2>/dev/null || true
 )
 action="${1:-}";sid="${2:-}"
+if [ "$action" = start-v2 ] || [ "$action" = menu-verify-v2 ]; then
+    [ "$#" -eq 6 ] && safe_id "$sid" || fail invalid-v2-selection
+    [ -r "$sessions/$sid" ] || fail unknown-session
+    [ "$(cat "$base/tmp/mobile-resource/active-session" 2>/dev/null || true)" = "$sid" ] || fail stale-session
+    load_v2_candidate || fail v2-start-unavailable
+    requested_sha="$(printf '%s' "$6" | tr 'A-F' 'a-f')"
+    [ "$3" = "$v2_asset" ] && [ "$4" = "$v2_serial" ] &&
+        [ "$5" = "$v2_size" ] && [ "$requested_sha" = "$v2_sha" ] || fail package-selection-changed
+    if [ "$action" = start-v2 ]; then
+        rfcomm -a 2>/dev/null | grep -Eq 'rfcomm0:.*(connected|clean)' || fail vci-disconnected
+    fi
+    # Controller rechecks authorization and owns the existing diagnostic lock
+    # before returning pending. It must service the lease outside the CGI.
+    exec "$v2_controller" "$action" "$sid" "$v2_asset" "$v2_serial" "$v2_size" "$v2_sha" "$lock"
+fi
 if [ "$action" = supervise ];then
     safe_id "$sid" || exit 2
     launcher=""
@@ -78,12 +114,17 @@ case "$action" in
             candidate_package "$alias_id" || continue
             printf ',{"id":"%s","version":"%s","launchable":true,"resourcePath":"%s"}' "$alias_id" "$candidate_version" "$candidate_resource"
         done
+        if load_v2_candidate; then
+            printf ',{"id":"OBD","target":"OBD/OBD","version":"V10.12","launchable":true,"resourcePath":"OBD/OBD/V10.12/EN_DATA.emdb","resourceIdentity":{"formatVersion":2,"packageId":"%s","resourceId":"obd.mdb.en_data","issueSerial":%s,"size":%s,"sha256":"%s"}}' \
+                "$v2_asset" "$v2_serial" "$v2_size" "$v2_sha"
+        fi
         printf ']}\n';exit 0;;
     start|menu-verify) ;;
     *) fail unsupported-action;;
 esac
 safe_id "$sid" || fail invalid-session
 requested_package="${3:-}"
+[ "$requested_package" != OBD ] || fail v2-selection-required
 expected_target="${4:-}";expected_version="${5:-}"
 if [ -n "$expected_target$expected_version" ];then
     safe_relative "$expected_target" && safe_relative "$expected_version" || fail invalid-package-selection
