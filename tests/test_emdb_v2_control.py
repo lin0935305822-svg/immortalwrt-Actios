@@ -4,7 +4,6 @@ import json
 import os
 from pathlib import Path
 import socket
-import shlex
 import subprocess
 import sys
 import tempfile
@@ -12,8 +11,7 @@ import threading
 import time
 import unittest
 
-REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(REPOSITORY_ROOT / "files/usr/libexec"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "files/usr/libexec"))
 import obdclaw_emdb_v2_control as controller
 
 SID = "1" * 32
@@ -21,7 +19,12 @@ DEVICE = "2" * 32
 PHONE = "3" * 64
 SHA = "4" * 64
 FIELDS = ["obdclaw.obd", "7", "3797458", SHA]
-PACKET = b"OBDMDB02" + bytes(1152)
+def startup_packet(vehicle):
+    packet = bytearray(b"OBDMDB02" + bytes(1184))
+    packet[72:104] = bytes.fromhex(SHA)
+    encoded = vehicle.encode("ascii")
+    packet[588:588 + len(encoded)] = encoded
+    return bytes(packet)
 
 
 @unittest.skipUnless(os.geteuid() == 0, "root peer credentials required")
@@ -49,6 +52,9 @@ class ControlTest(unittest.TestCase):
             path = self.bundle / required
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text("candidate fixture\n")
+        packet = bytearray(startup_packet(str(self.bundle / controller.TARGET)))
+        packet[72:104] = bytes.fromhex(controller.file_digest(self.bundle / controller.TARGET))
+        self.packet = bytes(packet)
         record = self.bundle / "obd-v2.record"
         record.write_text("obdclaw.obd\n7\n3797458\n" + SHA + "\n")
         record.chmod(0o400)
@@ -60,18 +66,8 @@ class ControlTest(unittest.TestCase):
         (self.bundle / "verified.sha256").write_text(hashlib.sha256(manifest.encode()).hexdigest() + "\n")
         (self.bundle / "verified.sha256").chmod(0o600)
         launcher = self.candidates / "launch_selected_vehicle_runner.sh"
-        runner_code = (
-            "import os,socket,time; "
-            "channel=socket.socket(fileno=int(os.environ['CLOUD_DIAG_EMDB_CONTROL_FD'])); "
-            "assert len(channel.recv(1160)) == 1160; "
-            "open(os.environ['CLOUD_DIAG_RUNNER_STATE_DIR'] + '/seen','w').close(); "
-            "time.sleep(20)"
-        )
-        launcher.write_text(
-            "#!/bin/sh\nexec " + shlex.quote(sys.executable) + " -c "
-            + shlex.quote(runner_code) + "\n",
-            encoding="utf-8",
-        )
+        shutil_path = Path(__file__).resolve().parents[3] / "410/launch_selected_vehicle_runner.sh"
+        launcher.write_bytes(shutil_path.read_bytes())
         launcher.chmod(0o700)
 
         runtime = self.base
@@ -84,7 +80,7 @@ class ControlTest(unittest.TestCase):
         daemon.write_text(
             "#!/usr/bin/python3\nimport os,socket,time\n"
             "s=socket.socket(fileno=int(os.environ['CLOUD_DIAG_EMDB_CONTROL_FD']))\n"
-            "assert len(s.recv(1160))==1160\n"
+            "assert len(s.recv(1192))==1192\n"
             "open(os.environ['CLOUD_DIAG_RUNNER_STATE_DIR']+'/seen','w').close()\n"
             "time.sleep(20)\n")
         daemon.chmod(0o700)
@@ -144,7 +140,7 @@ class ControlTest(unittest.TestCase):
         self.assertTrue(predicate())
 
     def test_menu_grant_and_revocation(self):
-        server = self.serve(PACKET, keep_open=True)
+        server = self.serve(self.packet, keep_open=True)
         result = self.call()
         self.assertEqual(json.loads(result.stdout), {"ok": True, "pending": True,
                          "packageId": "OBD", "sessionId": SID}, result.stderr)
@@ -169,12 +165,26 @@ class ControlTest(unittest.TestCase):
         self.assertFalse((self.sessions / (".menu-verify-" + SID)).exists())
 
     def test_bad_grant_candidate_and_session_changes(self):
-        server = self.serve(PACKET[:-1])
+        server = self.serve(self.packet[:-1])
         self.assertEqual(json.loads(self.call().stdout)["error"], "v2-authorization-required")
         server.join(5)
         self.assertFalse(self.lock.exists())
+
+        license_file = self.bundle / "OBD/OBD/V10.12/license.dat"
+        license_file.parent.mkdir(parents=True, exist_ok=True)
+        license_file.write_text("retired native license\n")
+        self.assertEqual(json.loads(self.call().stdout)["error"], "v2-candidate-integrity-failed")
+        license_file.unlink()
         (self.bundle / controller.TARGET).write_text("tampered\n")
         self.assertEqual(json.loads(self.call().stdout)["error"], "v2-candidate-integrity-failed")
+        self.assertFalse(self.lock.exists())
+
+    def test_runner_record_so_digest_mismatch_is_rejected(self):
+        packet = bytearray(self.packet)
+        packet[72] ^= 1
+        server = self.serve(bytes(packet))
+        self.assertEqual(json.loads(self.call().stdout)["error"], "v2-so-digest-mismatch")
+        server.join(5)
         self.assertFalse(self.lock.exists())
 
     def test_readiness_and_normal_start_boundary(self):

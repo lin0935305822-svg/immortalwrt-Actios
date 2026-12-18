@@ -16,7 +16,8 @@ import sys
 import time
 
 TARGET = Path("OBD/OBD/V10.12/libscan.so")
-REQUIRED_FILES = {TARGET, Path("OBD/OBD/V10.12/license.dat")}
+REQUIRED_FILES = {TARGET}
+FORBIDDEN_FILES = {Path("OBD/OBD/V10.12/license.dat")}
 HEX64 = re.compile(r"[0-9a-f]{64}")
 SESSION = re.compile(r"[0-9a-f]{32}")
 PACKAGE = re.compile(r"[a-z][a-z0-9_]*(?:\.[a-z0-9_]+)+")
@@ -75,8 +76,11 @@ def verify_bundle(bundle, selected):
             raise Denied("v2-invalid-candidate-manifest")
         digest, relative = match.groups()
         path = Path(relative)
-        if path.is_absolute() or ".." in path.parts or path in expected or path == Path("checksums.sha256"):
+        if (path.is_absolute() or ".." in path.parts or path in expected
+                or path == Path("checksums.sha256")):
             raise Denied("v2-invalid-candidate-manifest")
+        if path in FORBIDDEN_FILES:
+            raise Denied("v2-native-license-present")
         expected[path] = digest
     required = REQUIRED_FILES | {Path("obd-v2.record")}
     if not required.issubset(expected):
@@ -146,6 +150,18 @@ def authority_socket(path):
 
 def reply(**fields):
     print(json.dumps(fields, separators=(",", ":")), flush=True)
+
+
+def peek_start_record(channel, expected_so_sha, expected_vehicle_so):
+    packet = bytearray(1192)
+    size, _, _, _ = channel.recvmsg_into([packet], 0, socket.MSG_PEEK | socket.MSG_TRUNC)
+    if size != len(packet) or packet[:8] != b"OBDMDB02":
+        raise Denied("v2-authorization-required")
+    if bytes(packet[72:104]).hex() != expected_so_sha:
+        raise Denied("v2-so-digest-mismatch")
+    vehicle_field = bytes(packet[588:1100]).split(b"\0", 1)[0].decode("ascii", "strict")
+    if vehicle_field != expected_vehicle_so:
+        raise Denied("v2-vehicle-path-mismatch")
 
 
 def release_lock(lock):
@@ -251,10 +267,7 @@ def start_menu(sid, expected, lock, channel_path, bundle):
                 raise Denied("v2-authority-unavailable")
             # The Runner consumes the complete packet and sees the authority
             # as its peer. This process only inspects its non-secret type tag.
-            prefix = bytearray(8)
-            size, _, _, _ = channel.recvmsg_into([prefix], 0, socket.MSG_PEEK | socket.MSG_TRUNC)
-            if size != 1160 or prefix != b"OBDMDB02":
-                raise Denied("v2-authorization-required")
+            peek_start_record(channel, so_sha, str(bundle / TARGET))
             if not authorized():
                 raise Denied("stale-session")
             channel.setblocking(True)
