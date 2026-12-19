@@ -16,7 +16,8 @@ load_v2_candidate(){
     candidate_package OBD || return 1
     v2_registry="$candidate_dir/obd-v2.record"
     [ -x "$v2_controller" ] && [ -f "$v2_registry" ] && [ ! -L "$v2_registry" ] || return 1
-    case "$(stat -c '%u:%a' "$v2_registry" 2>/dev/null)" in 0:400|0:600) ;; *) return 1;; esac
+    # The controller verifies root ownership and mode 0400/0600. Minimal 410
+    # images do not provide the stat utility.
     [ "$(wc -c <"$v2_registry")" -le 256 ] || return 1
     {
         IFS= read -r v2_asset && IFS= read -r v2_serial &&
@@ -32,17 +33,31 @@ load_v2_candidate(){
     [ "${#v2_sha}" -eq 64 ] || return 1
     [ "$candidate_target" = OBD/OBD/V10.12 ] &&
         [ "$candidate_resource" = OBD/OBD/V10.12/EN_DATA.emdb ] || return 1
-    "$v2_controller" ready "$candidate_dir" "$v2_asset" "$v2_serial" "$v2_size" "$v2_sha" >/dev/null 2>&1
+    v2_launchable=false; v2_authorization=unavailable
+    if "$v2_controller" ready "$candidate_dir" "$v2_asset" "$v2_serial" "$v2_size" "$v2_sha" >/dev/null 2>&1; then
+        v2_launchable=true; v2_authorization=authorized
+    fi
+    return 0
 }
 load_package(){
-    [ -s "$base/bundle_manifest.json" ] && [ -x "$base/bin/launch_real_package_runner.sh" ] || fail runtime-missing
+    [ -s "$base/bundle_manifest.json" ] || fail runtime-missing
+    [ -x "$base/bin/launch_real_package_runner.sh" ] || [ -x "$base/bin/launch_selected_vehicle_runner.sh" ] || fail runtime-missing
     version_dir="$(sed -n 's/.*"vehicleVersionDir"[[:space:]]*:[[:space:]]*"\([A-Za-z0-9_./-]*\)".*/\1/p' "$base/bundle_manifest.json")"
     case "$version_dir" in ''|/*|*..*)fail invalid-runtime-manifest;;esac
-    [ -s "$base/vehicles/$version_dir/libscan.so" ] || fail package-missing
+    [ -s "$base/vehicles/$version_dir/libscan.so" ] || [ -s "$base/vehicles/$version_dir/libscan.so.emdb" ] || fail package-missing
     package_parent="${version_dir%/*}";package_id="${package_parent##*/}";package_version="${version_dir##*/}"
     safe_id "$package_id" || fail invalid-runtime-manifest
 }
+candidate_library_valid(){
+    if [ -s "$candidate_dir/$candidate_target/libscan.so" ]; then
+        [ "$(sha256sum "$candidate_dir/$candidate_target/libscan.so" | cut -d ' ' -f 1)" = "$candidate_so_digest" ]
+        return
+    fi
+    [ -s "$candidate_dir/$candidate_target/libscan.so.emdb" ] && [ -x "$v2_controller" ] &&
+        "$v2_controller" check-candidate "$candidate_dir" "$candidate_so_digest" >/dev/null 2>&1
+}
 candidate_package(){
+    candidate_error=package-not-installed
     candidate_id="$1"
     safe_id "$candidate_id" || return 1
     registry="$candidates/registry/$candidate_id"
@@ -61,11 +76,11 @@ candidate_package(){
     case "$candidate_target" in */"$candidate_id"/*|*/DG_*/*) ;;*)return 1;;esac
     [ "$candidate_resource" = "$candidate_target/EN_DATA.emdb" ] || return 1
     candidate_dir="$candidates/$candidate_stage"
+    candidate_error=package-integrity-failed
     [ -f "$candidate_dir/checksums.sha256" ] && [ -f "$candidate_dir/verified.sha256" ] &&
         [ "$(cat "$candidate_dir/verified.sha256")" = "$candidate_digest" ] &&
         [ "$(sha256sum "$candidate_dir/checksums.sha256" | cut -d ' ' -f 1)" = "$candidate_digest" ] &&
-        [ -s "$candidate_dir/$candidate_target/libscan.so" ] &&
-        [ "$(sha256sum "$candidate_dir/$candidate_target/libscan.so" | cut -d ' ' -f 1)" = "$candidate_so_digest" ] &&
+        candidate_library_valid &&
         [ -x "$candidates/launch_selected_vehicle_runner.sh" ] || return 1
 }
 kill_tree() (
@@ -84,7 +99,7 @@ if [ "$action" = start-v2 ] || [ "$action" = menu-verify-v2 ]; then
     [ "$#" -eq 6 ] && safe_id "$sid" || fail invalid-v2-selection
     [ -r "$sessions/$sid" ] || fail unknown-session
     [ "$(cat "$base/tmp/mobile-resource/active-session" 2>/dev/null || true)" = "$sid" ] || fail stale-session
-    load_v2_candidate || fail v2-start-unavailable
+    load_v2_candidate && [ "$v2_launchable" = true ] || fail v2-start-unavailable
     requested_sha="$(printf '%s' "$6" | tr 'A-F' 'a-f')"
     [ "$3" = "$v2_asset" ] && [ "$4" = "$v2_serial" ] &&
         [ "$5" = "$v2_size" ] && [ "$requested_sha" = "$v2_sha" ] || fail package-selection-changed
@@ -112,18 +127,24 @@ fi
 load_package
 case "$action" in
     list)
-        printf '{"ok":true,"packages":[{"id":"%s","version":"%s","launchable":true}' "$package_id" "$package_version"
+        printf '{"ok":true,"packages":['
+        separator=""
+        if [ "$package_id" != OBD ]; then
+            printf '{"id":"%s","version":"%s","launchable":true}' "$package_id" "$package_version"
+            separator=,
+        fi
         for registry in "$candidates"/registry/*;do
             [ -f "$registry" ] || continue
             alias_id="${registry##*/}"
             [ "$alias_id" != "$package_id" ] || continue
             [ "$alias_id" != OBD ] || continue
             candidate_package "$alias_id" || continue
-            printf ',{"id":"%s","version":"%s","launchable":true,"resourcePath":"%s"}' "$alias_id" "$candidate_version" "$candidate_resource"
+            printf '%s{"id":"%s","version":"%s","launchable":true,"resourcePath":"%s"}' "$separator" "$alias_id" "$candidate_version" "$candidate_resource"
+            separator=,
         done
         if load_v2_candidate; then
-            printf ',{"id":"OBD","target":"OBD/OBD","version":"V10.12","launchable":true,"resourcePath":"OBD/OBD/V10.12/EN_DATA.emdb","resourceIdentity":{"formatVersion":2,"packageId":"%s","resourceId":"obd.mdb.en_data","issueSerial":%s,"size":%s,"sha256":"%s"}}' \
-                "$v2_asset" "$v2_serial" "$v2_size" "$v2_sha"
+            printf '%s{"id":"OBD","target":"OBD/OBD","version":"V10.12","launchable":%s,"authorizationStatus":"%s","resourcePath":"OBD/OBD/V10.12/EN_DATA.emdb","resourceIdentity":{"formatVersion":2,"packageId":"%s","resourceId":"obd.mdb.en_data","issueSerial":%s,"size":%s,"sha256":"%s"}}' \
+                "$separator" "$v2_launchable" "$v2_authorization" "$v2_asset" "$v2_serial" "$v2_size" "$v2_sha"
         fi
         printf ']}\n';exit 0;;
     start|menu-verify) ;;
@@ -138,7 +159,7 @@ if [ -n "$expected_target$expected_version" ];then
     [ -n "$expected_target" ] && [ -n "$expected_version" ] || fail invalid-package-selection
     selected_target="$package_parent";selected_version="$package_version"
     if [ "$requested_package" != "$package_id" ];then
-        candidate_package "$requested_package" || fail package-not-installed
+        candidate_package "$requested_package" || fail "$candidate_error"
         selected_target="${candidate_target%/*}";selected_version="$candidate_version"
     fi
     [ "$selected_target" = "$expected_target" ] && [ "$selected_version" = "$expected_version" ] || fail package-selection-changed
@@ -147,7 +168,7 @@ if [ "$action" = menu-verify ] && [ "$requested_package" = "$package_id" ];then
     fail menu-verify-requires-vehicle-candidate
 fi
 if [ "$requested_package" != "$package_id" ];then
-    candidate_package "$requested_package" || fail package-not-installed
+    candidate_package "$requested_package" || fail "$candidate_error"
     export CLOUD_DIAG_SELECTED_VEHICLE_DIR="$candidate_dir/$candidate_target"
     export CLOUD_DIAG_SELECTED_LAUNCHER="$candidates/launch_selected_vehicle_runner.sh"
     package_id="$requested_package"
