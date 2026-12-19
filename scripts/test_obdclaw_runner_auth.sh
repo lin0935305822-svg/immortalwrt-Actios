@@ -140,7 +140,10 @@ cat >"$tmp/v2-bin/control" <<'EOF'
 #!/bin/sh
 set -eu
 case "$1" in
-    ready) [ "$#" -eq 6 ] && [ "$3" = obdclaw.obd ] && [ "$4" = 7 ];;
+    ready)
+        [ "$#" -eq 6 ] && [ "$3" = obdclaw.obd ] && [ "$4" = 7 ]
+        mode="$(/usr/bin/stat -c %a "$TEST_V2_REGISTRY")"
+        [ "$mode" = 400 ] || [ "$mode" = 600 ];;
     start-v2|menu-verify-v2)
         [ "$#" -eq 7 ] && [ "$3" = obdclaw.obd ] && [ "$4" = 7 ]
         printf '%s\n' "$1" >>"$TEST_V2_DISPATCH"

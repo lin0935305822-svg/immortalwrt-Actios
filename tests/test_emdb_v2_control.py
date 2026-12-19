@@ -66,8 +66,16 @@ class ControlTest(unittest.TestCase):
         (self.bundle / "verified.sha256").write_text(hashlib.sha256(manifest.encode()).hexdigest() + "\n")
         (self.bundle / "verified.sha256").chmod(0o600)
         launcher = self.candidates / "launch_selected_vehicle_runner.sh"
-        shutil_path = Path(__file__).resolve().parents[3] / "410/launch_selected_vehicle_runner.sh"
-        launcher.write_bytes(shutil_path.read_bytes())
+        # Keep this firmware-repository controller fixture independent of the
+        # control repository. The production launcher has its own control-side
+        # regression; this fixture only needs to preserve the grant FD.
+        launcher.write_text(
+            "#!/bin/sh\n"
+            "exec \"$CLOUD_DIAG_RUNNER_BASE_DIR/android-runtime/system/bin/linker64\" "
+            "\"$CLOUD_DIAG_RUNNER_BASE_DIR/bin/obdclaw_scan_runner_daemon\" "
+            "\"$CLOUD_DIAG_SELECTED_VEHICLE_DIR/libscan.so\"\n",
+            encoding="utf-8",
+        )
         launcher.chmod(0o700)
 
         runtime = self.base
