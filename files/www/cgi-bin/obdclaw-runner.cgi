@@ -319,6 +319,10 @@ content_length="${CONTENT_LENGTH:-0}"
 valid_number "$content_length" || reply '{"ok":false,"error":"invalid-length"}'
 [ "$content_length" -le "$MAX_REQUEST_BODY" ] || reply '{"ok":false,"error":"body-too-large"}'
 body="$(head -c "$content_length" 2>/dev/null)"
+if [ "$content_length" -gt 98304 ] &&
+    { [ "${OBDCLAW_FAST_DISABLE:-0}" = 1 ] || [ ! -x "$fast_helper" ]; }; then
+    reply '{"ok":false,"error":"native-resource-helper-required"}'
+fi
 
 action="${body##*&action=}"
 if [ "$action" = PHONE_CHALLENGE ]; then
