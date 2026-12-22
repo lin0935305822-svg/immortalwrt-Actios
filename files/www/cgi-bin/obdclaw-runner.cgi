@@ -30,7 +30,7 @@ fi
 NATIVE_FRAME_FILE="${OBDCLAW_NATIVE_UI_FRAME_FILE:-$RUNNER_TMP_DIR/native-ui.json}"
 NATIVE_REPLY_FILE="${OBDCLAW_NATIVE_UI_REPLY_FILE:-$RUNNER_TMP_DIR/native-ui-reply.json}"
 MOBILE_RESOURCE_DIR="${OBDCLAW_MOBILE_RESOURCE_DIR:-$RUNNER_TMP_DIR/mobile-resource}"
-MAX_REQUEST_BODY=400000
+MAX_REQUEST_BODY=6000000
 MAX_NATIVE_FRAME=131072
 . "$(dirname "$0")/obdclaw-ui-contract.sh"
 MAX_NATIVE_FRAME="$UI_MAX_FRAME_BYTES"
@@ -309,9 +309,29 @@ read_mobile_resource_request() {
     resource_path="$(sed -n '3p' "$resource_request")"
     resource_block_index="$(sed -n '4p' "$resource_request")"
     resource_max_blocks="$(sed -n '5p' "$resource_request")";resource_max_blocks="${resource_max_blocks:-1}"
+    resource_prefetch_hint="$(sed -n '6p' "$resource_request")"
+    resource_hint_json=""
+    if [ -n "$resource_prefetch_hint" ]; then
+        case "$resource_prefetch_hint" in *[!0-9,]*) return 1;; esac
+        resource_hint_count=1;resource_hint_tail="$resource_prefetch_hint";resource_hint_seen=""
+        while [ "${resource_hint_tail#*,}" != "$resource_hint_tail" ]; do resource_hint_count=$((resource_hint_count+1));resource_hint_tail="${resource_hint_tail#*,}";done
+        [ "$resource_hint_count" -eq "$resource_max_blocks" ] && [ "$resource_hint_count" -le 64 ] || return 1
+        if [ "$resource_hint_count" -le 4 ]; then [ "${resource_prefetch_hint%%,*}" = "$resource_block_index" ] || return 1; fi
+        old_ifs="$IFS";IFS=,;set -- $resource_prefetch_hint;IFS="$old_ifs"
+        [ "$#" -eq "$resource_hint_count" ] || return 1
+        resource_hint_position=0
+        for resource_hint_item do
+            valid_number "$resource_hint_item" || return 1
+            case ",$resource_hint_seen," in *",$resource_hint_item,"*) return 1;; esac
+            if [ "$resource_hint_count" -gt 4 ] && [ "$resource_hint_item" -ne "$resource_hint_position" ]; then return 1; fi
+            resource_hint_seen="${resource_hint_seen:+$resource_hint_seen,}$resource_hint_item"
+            resource_hint_position=$((resource_hint_position+1))
+        done
+        resource_hint_json=",\"prefetchHint\":[${resource_prefetch_hint}]"
+    fi
     safe_id "$resource_session" && valid_number "$resource_request_id" &&
         safe_resource_path "$resource_path" && valid_number "$resource_block_index" &&
-        valid_number "$resource_max_blocks" && [ "$resource_max_blocks" -ge 1 ] && [ "$resource_max_blocks" -le 16 ]
+        valid_number "$resource_max_blocks" && [ "$resource_max_blocks" -ge 1 ] && [ "$resource_max_blocks" -le 64 ]
 }
 
 [ "${REQUEST_METHOD:-}" = POST ] || reply '{"ok":false,"error":"method-not-allowed"}'
@@ -614,6 +634,7 @@ case "$action" in
     RESOURCE_NEXT)
         if read_mobile_resource_request && [ "$resource_session" = "$session_id" ]; then
             resource_extra="";[ "$resource_max_blocks" = 1 ] || resource_extra=",\"maxBlocks\":$resource_max_blocks"
+            [ -n "$resource_hint_json" ] && resource_extra=",\"maxBlocks\":$resource_max_blocks$resource_hint_json"
             reply "{\"protocol\":\"obdclaw.mobile-resource.v1\",\"sessionId\":\"$resource_session\",\"requestId\":$resource_request_id,\"path\":\"$resource_path\",\"blockIndex\":$resource_block_index$resource_extra}"
         fi
         reply 'null'
@@ -627,6 +648,12 @@ case "$action" in
         case "&$body" in *'&blockCount='*)reply_blocks="${body#*blockCount=}";reply_blocks="${reply_blocks%%&*}";;esac
         reply_block_bytes=0
         case "&$body" in *'&blockBytes='*)reply_block_bytes="${body#*blockBytes=}";reply_block_bytes="${reply_block_bytes%%&*}";;esac
+        reply_block_indices=""
+        case "&$body" in *'&blockIndices='*)reply_block_indices="${body#*blockIndices=}";reply_block_indices="${reply_block_indices%%&*}";reply_block_indices="$(printf '%s' "$reply_block_indices" | sed -e 's|%2[Cc]|,|g')";;esac
+        valid_number "$reply_blocks" && [ "$reply_blocks" -ge 1 ] || reply '{"ok":false,"error":"invalid-resource-reply"}'
+        if [ "$reply_blocks" -gt 4 ] || [ "${#reply_payload}" -gt 360000 ]; then
+            reply '{"ok":false,"error":"native-resource-helper-required"}'
+        fi
         # A data block is roughly 5.5 KB of Base64. The generic POSIX-shell
         # decoder loops per character and can outlive uhttpd's CGI deadline,
         # leaving the session locked. Android's form encoder escapes only
@@ -634,7 +661,7 @@ case "$action" in
         reply_payload="$(printf '%s' "$reply_payload" | sed -e 's|%2[Bb]|+|g' -e 's|%2[Ff]|/|g' -e 's|%3[Dd]|=|g')"
         valid_number "$reply_request_id" && safe_resource_path "$reply_resource_path" &&
             valid_number "$reply_block_index" && safe_base64 "$reply_payload" &&
-            valid_number "$reply_blocks" && [ "$reply_blocks" -ge 1 ] && [ "$reply_blocks" -le 16 ] ||
+            valid_number "$reply_blocks" && [ "$reply_blocks" -ge 1 ] && [ "$reply_blocks" -le 64 ] ||
             reply '{"ok":false,"error":"invalid-resource-reply"}'
         valid_number "$reply_block_bytes" && [ "$reply_block_bytes" -le 65564 ] &&
             { [ "$reply_blocks" -eq 1 ] || [ "$reply_block_bytes" -ge 29 ]; } || reply '{"ok":false,"error":"invalid-resource-reply"}'
@@ -643,8 +670,12 @@ case "$action" in
             [ "$reply_resource_path" = "$resource_path" ] &&
             [ "$reply_block_index" = "$resource_block_index" ] && [ "$reply_blocks" -le "$resource_max_blocks" ] ||
             reply '{"ok":false,"error":"stale-resource-request"}'
+        if [ -n "$resource_prefetch_hint" ]; then
+            [ "$reply_block_indices" = "$resource_prefetch_hint" ] && [ "$reply_blocks" = "$resource_max_blocks" ] || reply '{"ok":false,"error":"stale-resource-request"}'
+        fi
+        if [ -z "$resource_prefetch_hint" ] && [ -n "$reply_block_indices" ]; then reply '{"ok":false,"error":"stale-resource-request"}'; fi
         resource_tmp="$MOBILE_RESOURCE_DIR/response.tmp.$$"
-        printf '%s\n%s\n%s\n%s\n%s\n%s\n%s\n' "$session_id" "$reply_request_id" "$reply_resource_path" "$reply_block_index" "$reply_payload" "$reply_blocks" "$reply_block_bytes" >"$resource_tmp"
+        printf '%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n' "$session_id" "$reply_request_id" "$reply_resource_path" "$reply_block_index" "$reply_payload" "$reply_blocks" "$reply_block_bytes" "$reply_block_indices" >"$resource_tmp"
         chmod 0600 "$resource_tmp" && mv "$resource_tmp" "$MOBILE_RESOURCE_DIR/response" || {
             rm -f "$resource_tmp"
             reply '{"ok":false,"error":"resource-response-unavailable"}'
