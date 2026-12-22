@@ -30,7 +30,7 @@ fi
 NATIVE_FRAME_FILE="${OBDCLAW_NATIVE_UI_FRAME_FILE:-$RUNNER_TMP_DIR/native-ui.json}"
 NATIVE_REPLY_FILE="${OBDCLAW_NATIVE_UI_REPLY_FILE:-$RUNNER_TMP_DIR/native-ui-reply.json}"
 MOBILE_RESOURCE_DIR="${OBDCLAW_MOBILE_RESOURCE_DIR:-$RUNNER_TMP_DIR/mobile-resource}"
-MAX_REQUEST_BODY=98304
+MAX_REQUEST_BODY=400000
 MAX_NATIVE_FRAME=131072
 . "$(dirname "$0")/obdclaw-ui-contract.sh"
 MAX_NATIVE_FRAME="$UI_MAX_FRAME_BYTES"
@@ -49,7 +49,7 @@ reply() { printf 'Content-Type: application/json\r\nCache-Control: no-store\r\n\
 safe_id() { case "$1" in ''|*[!A-Za-z0-9_-]*) return 1;; esac; [ "${#1}" -le 128 ]; }
 safe_share_type() { case "$1" in ''|*[!A-Za-z0-9_]*) return 1;; esac; [ "${#1}" -le 64 ]; }
 safe_resource_path() { case "$1" in ''|*..*|*[!A-Za-z0-9_.-]*) return 1;; esac; [ "${#1}" -le 128 ]; }
-safe_base64() { case "$1" in ''|*[!A-Za-z0-9+/=]*) return 1;; esac; [ "$((${#1} % 4))" -eq 0 ] && [ "${#1}" -le 90112 ]; }
+safe_base64() { case "$1" in ''|*[!A-Za-z0-9+/=]*) return 1;; esac; [ "$((${#1} % 4))" -eq 0 ] && [ "${#1}" -le 360000 ]; }
 decode_base64() {
     if command -v base64 >/dev/null 2>&1; then base64 -d
     else openssl base64 -d -A
