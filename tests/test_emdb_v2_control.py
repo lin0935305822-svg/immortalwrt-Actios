@@ -201,8 +201,21 @@ class ControlTest(unittest.TestCase):
         self.assertEqual(self.call(*args).returncode, 0)
         server.join(5)
         self.assertEqual(self.authority_request["issueSerial"], 7)
-        self.assertEqual(json.loads(self.call("start-v2", SID, *FIELDS, str(self.lock)).stdout)["error"],
-                         "v2-menu-verification-required")
+        (self.candidates / "launch_selected_vehicle_runner.sh").write_text(
+            "#!/bin/sh\nexec \"$CLOUD_DIAG_RUNNER_BASE_DIR/bin/obdclaw_scan_runner_daemon\"\n",
+            encoding="ascii")
+        (self.candidates / "launch_selected_vehicle_runner.sh").chmod(0o700)
+        server = self.serve(self.packet, keep_open=True)
+        result = self.call("start-v2", SID, *FIELDS, str(self.lock))
+        self.assertEqual(json.loads(result.stdout), {"ok": True, "pending": True,
+                         "packageId": "OBD", "sessionId": SID}, result.stderr)
+        self.wait_until((self.base / "seen").exists)
+        self.assertEqual(self.authority_request["action"], "diagnostic-v2")
+        self.assertEqual(self.authority_request["actionScope"], "obdclaw.obd.full.v1")
+        self.assertFalse((self.sessions / (".menu-verify-" + SID)).exists())
+        (self.state / "phones" / f"{PHONE}.pem").unlink(missing_ok=True)
+        self.wait_until(lambda: not self.lock.exists())
+        server.join(5)
 
 
 if __name__ == "__main__":

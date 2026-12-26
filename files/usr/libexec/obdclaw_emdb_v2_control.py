@@ -16,11 +16,63 @@ import sys
 import time
 
 TARGET = Path("OBD/OBD/V10.12/libscan.so")
+FULL_ACTION_SCOPE = "obdclaw.obd.full.v1"
+MENU_ACTION_SCOPE = "obdclaw.obd.menu.v1"
 REQUIRED_FILES = {TARGET}
 FORBIDDEN_FILES = {Path("OBD/OBD/V10.12/license.dat")}
+ENCRYPTED_TARGET = TARGET.with_suffix('.so.emdb')
+LIBRARY_METADATA = Path('so-resource.json')
+RUNTIME_LOG_DIR = TARGET.parent / 'Logging'
+RUNTIME_LOG_NAME = re.compile(r'[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}-[0-9]{2}-[0-9]{2}\.log')
+MAX_RUNTIME_LOG_BYTES = 2 * 1024 * 1024
+MAX_RUNTIME_LOG_FILES = 12
 HEX64 = re.compile(r"[0-9a-f]{64}")
 SESSION = re.compile(r"[0-9a-f]{32}")
 PACKAGE = re.compile(r"[a-z][a-z0-9_]*(?:\.[a-z0-9_]+)+")
+VEHICLE_PROFILE = 'svci.vehicle-runtime.arm64.v1'
+
+
+def runtime_contract(bundle):
+    """Read public routing inputs. The C bundle/authority binds them to the
+    trusted manifest; this file never grants permission by itself."""
+    path = bundle / 'runtime-contract.json'
+    if not path.exists() and not path.is_symlink():
+        return None
+    def unique(pairs):
+        result = {}
+        for name, value in pairs:
+            if name in result:
+                raise Denied('invalid-vehicle-runtime-contract')
+            result[name] = value
+        return result
+    value = json.loads(protected_file(path, 4096), object_pairs_hook=unique)
+    if not isinstance(value, dict) or set(value) != {
+            'runtimeProfile', 'packageId', 'resourceId', 'cipherPath', 'libraryResourceId'}:
+        raise Denied('invalid-vehicle-runtime-contract')
+    if value['runtimeProfile'] != VEHICLE_PROFILE:
+        raise Denied('invalid-vehicle-runtime-contract')
+    for key in ('packageId', 'resourceId', 'libraryResourceId'):
+        item = value[key]
+        if not isinstance(item, str) or len(item) > 128 or not re.fullmatch(
+                r'[a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*)+', item):
+            raise Denied('invalid-vehicle-runtime-contract')
+    cipher = value['cipherPath']
+    if (not isinstance(cipher, str) or len(cipher) > 128 or not cipher.endswith('.emdb')
+            or not re.fullmatch(r'[A-Za-z0-9_.+/-]+', cipher)
+            or any(part in ('', '.', '..') for part in cipher.split('/'))):
+        raise Denied('invalid-vehicle-runtime-contract')
+    parts = cipher.split('/')
+    if len(parts) < 4 or not re.fullmatch(r'V[0-9][A-Za-z0-9_.+-]*', parts[2]):
+        raise Denied('invalid-vehicle-runtime-contract')
+    entry = '/'.join(parts[:3]) + '/libscan.so'
+    if (len(entry + '.emdb') > 128 or cipher == entry + '.emdb'
+            or value['resourceId'] == value['libraryResourceId']):
+        raise Denied('invalid-vehicle-runtime-contract')
+    return value
+
+
+def vehicle_target(contract):
+    return Path('/'.join(contract['cipherPath'].split('/')[:3])) / 'libscan.so' if contract else TARGET
 
 
 class Denied(Exception):
@@ -58,7 +110,122 @@ def file_digest(path):
     return digest.hexdigest()
 
 
+def native_guard(arguments, data=None):
+    """Opt-in native input validator. It neither issues nor verifies a grant.
+
+    Execute the already opened root-owned file, avoiding a path replacement
+    between inspection and exec. A configured helper never falls back.
+    """
+    configured = os.environ.get('OBDCLAW_PLATFORM_GUARD')
+    if configured is None:
+        return None
+    try:
+        path = Path(configured)
+        if not configured or not path.is_absolute() or path != path.resolve(strict=True):
+            raise Denied('v2-native-guard-unavailable')
+        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb') as stream:
+            info = os.fstat(stream.fileno())
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022
+                    or not info.st_mode & 0o111):
+                raise Denied('v2-native-guard-unavailable')
+            result = subprocess.run(['/proc/self/fd/' + str(stream.fileno()), *arguments],
+                                    input=data, stdin=subprocess.DEVNULL if data is None else None,
+                                    capture_output=True, pass_fds=(stream.fileno(),),
+                                    timeout=30 if arguments[:1] in (['bundle'], ['vehicle-bundle']) else 3,
+                                    env={'PATH': '/usr/sbin:/usr/bin:/sbin:/bin', 'LANG': 'C'})
+        if arguments[:1] in (['bundle'], ['vehicle-bundle']):
+            if result.returncode == 0 and not result.stderr:
+                match = re.fullmatch(rb'OK ([0-9a-f]{64}) ([0-9a-f]{64})\n', result.stdout)
+                if match:
+                    return tuple(value.decode('ascii') for value in match.groups())
+            errors = {
+                'invalid-v2-selection', 'v2-invalid-candidate-path', 'v2-unsafe-local-path',
+                'v2-candidate-integrity-failed', 'v2-invalid-local-file',
+                'v2-invalid-candidate-manifest', 'v2-native-license-present',
+                'v2-ambiguous-library', 'v2-incomplete-candidate', 'v2-unsafe-resource-record',
+                'v2-candidate-identity-mismatch', 'v2-invalid-library-metadata',
+                'v2-library-identity-mismatch', 'v2-native-hash-unavailable',
+                'v2-native-guard-unavailable',
+            }
+            if result.returncode == 1 and not result.stderr:
+                for message in errors:
+                    if result.stdout == ('DENIED ' + message + '\n').encode('ascii'):
+                        raise Denied(message)
+            raise Denied('v2-native-guard-unavailable')
+        if result.returncode == 0 and result.stdout == b'OK\n' and result.stderr == b'':
+            return True
+        if result.returncode == 1 and result.stdout == b'INVALID\n' and result.stderr == b'':
+            return False
+        raise Denied('v2-native-guard-unavailable')
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        raise Denied('v2-native-guard-unavailable') from error
+
+
+def validate_library_metadata(metadata, contract=None):
+    required = {'schema', 'packageId', 'resourceId', 'issueSerial', 'abi',
+                'plainSha256', 'plainSize', 'cipherSha256', 'cipherSize', 'formatVersion', 'blockSize'}
+    if not isinstance(metadata, dict) or set(metadata) != required:
+        raise Denied('v2-invalid-library-metadata')
+    # JSON schema integers must remain integers on both implementations.
+    if any(type(metadata[name]) is not int for name in
+           ('issueSerial', 'plainSize', 'cipherSize', 'formatVersion', 'blockSize')):
+        raise Denied('v2-invalid-library-metadata')
+    try:
+        encoded = json.dumps(metadata, ensure_ascii=True, allow_nan=False).encode('ascii')
+    except (TypeError, ValueError, RecursionError) as error:
+        raise Denied('v2-invalid-library-metadata') from error
+    if len(encoded) > 4096:
+        raise Denied('v2-invalid-library-metadata')
+    package = contract['packageId'] if contract else 'obdclaw.obd'
+    resource = contract['libraryResourceId'] if contract else 'obd.so.arm64'
+    native = native_guard(['library-metadata', package, resource, 'arm64-v8a'], encoded)
+    if native is not None:
+        if not native:
+            raise Denied('v2-invalid-library-metadata')
+        return metadata
+    if (metadata['schema'] != 'obdclaw.encrypted-vehicle.v1'
+            or metadata['packageId'] != package or metadata['resourceId'] != resource
+            or metadata['abi'] != 'arm64-v8a' or metadata['formatVersion'] != 2
+            or metadata['blockSize'] != 65536
+            or not all(type(metadata[name]) is int and 1 <= metadata[name] <= 9007199254740991
+                       for name in ('issueSerial', 'plainSize', 'cipherSize'))
+            or metadata['plainSize'] < 64 or metadata['plainSize'] > 281474976645120
+            or metadata['cipherSize'] != 56 + metadata['plainSize']
+               + 16 * ((metadata['plainSize'] + 65535) // 65536)
+            or not all(isinstance(metadata[name], str) and HEX64.fullmatch(metadata[name])
+                       for name in ('plainSha256', 'cipherSha256'))):
+        raise Denied('v2-invalid-library-metadata')
+    return metadata
+
+
+def library_metadata(bundle):
+    def unique(pairs):
+        value = {}
+        for name, item in pairs:
+            if name in value:
+                raise Denied('v2-invalid-library-metadata')
+            value[name] = item
+        return value
+    return validate_library_metadata(json.loads(protected_file(bundle / LIBRARY_METADATA, 4096),
+                                                object_pairs_hook=unique), runtime_contract(bundle))
+
+
 def verify_bundle(bundle, selected):
+    contract = runtime_contract(bundle)
+    if contract and any(selected.get(name) != contract[name] for name in ('packageId', 'resourceId', 'cipherPath')):
+        raise Denied('v2-candidate-identity-mismatch')
+    arguments = ['vehicle-bundle' if contract else 'bundle',
+                          str(configuration('OBDCLAW_VEHICLE_CANDIDATES',
+                                            '/overlay/obdclaw/vehicle-candidates')),
+                          str(bundle), selected['packageId'], str(selected['issueSerial']),
+                          str(selected['cipherSize']), selected['cipherSha256']]
+    if contract:
+        arguments += [contract['resourceId'], contract['cipherPath'], contract['libraryResourceId']]
+    native = native_guard(arguments)
+    if native is not None:
+        return native
+    if contract:
+        raise Denied('vehicle-native-service-required')
     candidate_root = configuration("OBDCLAW_VEHICLE_CANDIDATES", "/overlay/obdclaw/vehicle-candidates")
     candidate_root = candidate_root.resolve(strict=True)
     if bundle != bundle.resolve(strict=True) or not bundle.is_relative_to(candidate_root):
@@ -82,13 +249,30 @@ def verify_bundle(bundle, selected):
         if path in FORBIDDEN_FILES:
             raise Denied("v2-native-license-present")
         expected[path] = digest
-    required = REQUIRED_FILES | {Path("obd-v2.record")}
+    encrypted = ENCRYPTED_TARGET in expected or LIBRARY_METADATA in expected
+    if encrypted and TARGET in expected:
+        raise Denied('v2-ambiguous-library')
+    required = ({ENCRYPTED_TARGET, LIBRARY_METADATA} if encrypted else REQUIRED_FILES) | {Path("obd-v2.record")}
     if not required.issubset(expected):
         raise Denied("v2-incomplete-candidate")
     found = set()
+    runtime_log_files = 0
     for item in bundle.rglob("*"):
         path = item.relative_to(bundle)
         mode = protected_metadata(item).st_mode
+        if path == RUNTIME_LOG_DIR:
+            if not stat.S_ISDIR(mode):
+                raise Denied('v2-candidate-integrity-failed')
+            continue
+        if RUNTIME_LOG_DIR in path.parents:
+            if (len(path.parts) != len(RUNTIME_LOG_DIR.parts) + 1
+                    or not stat.S_ISREG(mode) or not RUNTIME_LOG_NAME.fullmatch(path.name)
+                    or protected_metadata(item).st_size > MAX_RUNTIME_LOG_BYTES):
+                raise Denied('v2-candidate-integrity-failed')
+            runtime_log_files += 1
+            if runtime_log_files > MAX_RUNTIME_LOG_FILES:
+                raise Denied('v2-candidate-integrity-failed')
+            continue
         if stat.S_ISDIR(mode) or path in {Path("checksums.sha256"), Path("verified.sha256")}:
             continue
         if not stat.S_ISREG(mode) or path not in expected or file_digest(item) != expected[path]:
@@ -100,21 +284,37 @@ def verify_bundle(bundle, selected):
     manifest_hash = hashlib.sha256(manifest).hexdigest().encode()
     if verified != manifest_hash:
         raise Denied("v2-candidate-integrity-failed")
-    record = protected_file(bundle / "obd-v2.record", 256).decode("ascii").splitlines()
+    record_path = bundle / "obd-v2.record"
+    if stat.S_IMODE(protected_metadata(record_path).st_mode) not in (0o400, 0o600):
+        raise Denied("v2-unsafe-resource-record")
+    record = protected_file(record_path, 256).decode("ascii").splitlines()
     if (len(record) != 4 or record != [selected["packageId"], str(selected["issueSerial"]),
                                       str(selected["cipherSize"]), selected["cipherSha256"]]):
         raise Denied("v2-candidate-identity-mismatch")
+    if encrypted:
+        metadata = library_metadata(bundle)
+        if (metadata['packageId'] != selected['packageId']
+                or expected[ENCRYPTED_TARGET] != metadata['cipherSha256']
+                or protected_metadata(bundle / ENCRYPTED_TARGET).st_size != metadata['cipherSize']):
+            raise Denied('v2-library-identity-mismatch')
+        return manifest_hash.decode(), metadata['plainSha256']
     return manifest_hash.decode(), expected[TARGET]
 
 
-def selection(args):
+def selection(args, contract=None):
     package, issue, size, sha256 = args
+    native = native_guard(['selection', package, issue, size, sha256])
+    if native is not None:
+        if not native:
+            raise Denied('invalid-v2-selection')
+        return dict(packageId=package, resourceId=contract['resourceId'] if contract else "obd.mdb.en_data", issueSerial=int(issue),
+                    cipherSize=int(size), cipherSha256=sha256, cipherPath=contract['cipherPath'] if contract else "OBD-v7.emdb")
     if (not PACKAGE.fullmatch(package) or len(package) > 128 or not HEX64.fullmatch(sha256)
             or not all(re.fullmatch(r"[1-9][0-9]{0,15}", value) for value in (issue, size))
             or int(issue) > 9007199254740991 or not 73 <= int(size) <= 281543696121896):
         raise Denied("invalid-v2-selection")
-    return dict(packageId=package, resourceId="obd.mdb.en_data", issueSerial=int(issue),
-                cipherSize=int(size), cipherSha256=sha256, cipherPath="OBD-v7.emdb")
+    return dict(packageId=package, resourceId=contract['resourceId'] if contract else "obd.mdb.en_data", issueSerial=int(issue),
+                cipherSize=int(size), cipherSha256=sha256, cipherPath=contract['cipherPath'] if contract else "OBD-v7.emdb")
 
 
 def phone_authorization(state, sessions, resource_dir, sid):
@@ -133,7 +333,11 @@ def phone_authorization(state, sessions, resource_dir, sid):
 
 
 def authority_socket(path):
-    if not stat.S_ISSOCK(protected_metadata(path).st_mode):
+    try:
+        metadata = protected_metadata(path)
+    except FileNotFoundError as error:
+        raise Denied('v2-authority-unavailable') from error
+    if not stat.S_ISSOCK(metadata.st_mode):
         raise Denied("v2-authority-unavailable")
     channel = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
     try:
@@ -152,10 +356,10 @@ def reply(**fields):
     print(json.dumps(fields, separators=(",", ":")), flush=True)
 
 
-def peek_start_record(channel, expected_so_sha, expected_vehicle_so):
-    packet = bytearray(1192)
+def peek_start_record(channel, expected_so_sha, expected_vehicle_so, encrypted=False):
+    packet = bytearray(1100)
     size, _, _, _ = channel.recvmsg_into([packet], 0, socket.MSG_PEEK | socket.MSG_TRUNC)
-    if size != len(packet) or packet[:8] != b"OBDMDB02":
+    if size != (2384 if encrypted else 1192) or packet[:8] != (b'OBDMDB03' if encrypted else b'OBDMDB02'):
         raise Denied("v2-authorization-required")
     if bytes(packet[72:104]).hex() != expected_so_sha:
         raise Denied("v2-so-digest-mismatch")
@@ -164,12 +368,85 @@ def peek_start_record(channel, expected_so_sha, expected_vehicle_so):
         raise Denied("v2-vehicle-path-mismatch")
 
 
-def release_lock(lock):
+def release_lock(lock, expected_identity=None):
+    if expected_identity is not None:
+        try:
+            info = lock.lstat()
+        except FileNotFoundError:
+            return
+        if (info.st_dev, info.st_ino) != expected_identity:
+            return
     (lock / "owner").unlink(missing_ok=True)
     lock.rmdir()
 
 
-def supervise(channel, lock, bundle, base, launcher, sessions, sid, authorized):
+def native_supervisor(channel, lock, bundle, base, launcher, sessions, state,
+                      sid, device, fingerprint, menu_only, so_sha, contract=None):
+    """Delegate supervision over an already verified authority connection.
+
+    This does not issue a grant. The native process never consumes the Runner's
+    startup/renewal records, and readiness is required before replying pending.
+    """
+    configured = os.environ.get('OBDCLAW_PLATFORM_SUPERVISOR', '')
+    try:
+        path = Path(configured)
+        if not configured or not path.is_absolute() or path != path.resolve(strict=True):
+            raise Denied('v2-native-supervisor-unavailable')
+        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb') as executable:
+            info = os.fstat(executable.fileno())
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022
+                    or not info.st_mode & 0o111):
+                raise Denied('v2-native-supervisor-unavailable')
+            reader, writer = os.pipe()
+            pid = None
+            try:
+                pid = os.fork()
+                if pid == 0:
+                    try:
+                        os.close(reader)
+                        channel.set_inheritable(True)
+                        os.set_inheritable(writer, True)
+                        arguments = [str(path), 'supervise-vehicle' if contract else 'supervise', str(channel.fileno()), str(lock),
+                                     str(bundle), str(base), str(launcher), str(sessions), str(state),
+                                     sid, device, fingerprint, 'menu' if menu_only else 'full', so_sha,
+                                     '1' if (bundle / LIBRARY_METADATA).exists() else '0', str(writer)]
+                        if contract:
+                            arguments += [contract[name] for name in ('packageId', 'resourceId', 'cipherPath', 'libraryResourceId')]
+                        os.execve('/proc/self/fd/' + str(executable.fileno()), arguments,
+                                  {'PATH': '/usr/sbin:/usr/bin:/sbin:/bin', 'LANG': 'C'})
+                    finally:
+                        os._exit(126)
+                os.close(writer)
+                writer = None
+                readable, _, _ = select.select([reader], [], [], 5)
+                if readable and os.read(reader, 32) == b'READY\n':
+                    return pid
+                raise Denied('v2-native-supervisor-unavailable')
+            except BaseException:
+                if pid is not None and pid > 0:
+                    try:
+                        os.kill(pid, signal.SIGTERM)
+                    except ProcessLookupError:
+                        pass
+                    deadline = time.monotonic() + 4
+                    while time.monotonic() < deadline:
+                        exited, _ = os.waitpid(pid, os.WNOHANG)
+                        if exited:
+                            break
+                        time.sleep(.02)
+                    else:
+                        os.kill(pid, signal.SIGKILL)
+                        os.waitpid(pid, 0)
+                raise
+            finally:
+                os.close(reader)
+                if writer is not None:
+                    os.close(writer)
+    except (OSError, ValueError) as error:
+        raise Denied('v2-native-supervisor-unavailable') from error
+
+
+def supervise(channel, lock, bundle, base, launcher, sessions, sid, authorized, menu_only):
     stopping = False
 
     def stop(_signum, _frame):
@@ -177,7 +454,7 @@ def supervise(channel, lock, bundle, base, launcher, sessions, sid, authorized):
         stopping = True
 
     process = None
-    marker = sessions / (".menu-verify-" + sid)
+    marker = sessions / ((".menu-verify-" if menu_only else ".diagnostic-v2-") + sid)
     try:
         os.setsid()
         signal.signal(signal.SIGTERM, stop)
@@ -202,7 +479,9 @@ def supervise(channel, lock, bundle, base, launcher, sessions, sid, authorized):
                         "CLOUD_DIAG_SESSION_ID": sid,
                         "CLOUD_DIAG_EMDB_FORMAT": "v2",
                         "CLOUD_DIAG_EMDB_CONTROL_FD": str(channel.fileno()),
-                        "CLOUD_DIAG_MENU_VERIFY": "1",
+                        "CLOUD_DIAG_MENU_VERIFY": "1" if menu_only else "0",
+                        "CLOUD_DIAG_AUTH_MODE": "menu" if menu_only else "full",
+                        "CLOUD_DIAG_AUTH_SCOPE": MENU_ACTION_SCOPE if menu_only else FULL_ACTION_SCOPE,
                         "OBDCLAW_RUNNER_SESSION_DIR": str(sessions),
                     },
                     pass_fds=(channel.fileno(),), start_new_session=True,
@@ -231,7 +510,11 @@ def supervise(channel, lock, bundle, base, launcher, sessions, sid, authorized):
             release_lock(lock)
 
 
-def start_menu(sid, expected, lock, channel_path, bundle):
+def start_session(sid, expected, lock, channel_path, bundle, menu_only):
+    contract = runtime_contract(bundle)
+    target = vehicle_target(contract)
+    if contract and not os.environ.get('OBDCLAW_PLATFORM_SUPERVISOR'):
+        raise Denied('vehicle-native-service-required')
     base = configuration("OBDCLAW_DIAGNOSTIC_BASE", "/tmp/obdclaw-runner")
     sessions = configuration("OBDCLAW_RUNNER_SESSION_DIR", "/tmp/obdclaw-runner-sessions")
     state = configuration("OBDCLAW_CONTROL_STATE_DIR", "/overlay/obdclaw/local-control")
@@ -253,35 +536,44 @@ def start_menu(sid, expected, lock, channel_path, bundle):
         lock.mkdir(mode=0o700)
     except FileExistsError as error:
         raise Denied("diagnostic-start-busy") from error
+    lock_stat = lock.lstat()
+    lock_identity = (lock_stat.st_dev, lock_stat.st_ino)
     supervisor_started = False
     try:
         (lock / "owner").write_text(sid + "\n", encoding="ascii")
         if not authorized():
             raise Denied("stale-session")
-        request = dict(expected, action="menu-verify-v2", sessionId=sid, deviceId=device,
-                       phoneFingerprint=fingerprint, vehicleSo=str(bundle / TARGET),
+        request = dict(expected, action="menu-verify-v2" if menu_only else "diagnostic-v2",
+                       sessionId=sid, deviceId=device,
+                       phoneFingerprint=fingerprint, vehicleSo=str(bundle / target),
                        vehicleSoSha256=so_sha, bundleManifestSha256=manifest_sha)
+        if not menu_only:
+            request['actionScope'] = expected['packageId'] + '.full.v1' if contract else FULL_ACTION_SCOPE
         with authority_socket(channel_path) as channel:
             data = json.dumps(request, separators=(",", ":")).encode("ascii")
             if channel.send(data) != len(data):
                 raise Denied("v2-authority-unavailable")
             # The Runner consumes the complete packet and sees the authority
             # as its peer. This process only inspects its non-secret type tag.
-            peek_start_record(channel, so_sha, str(bundle / TARGET))
+            peek_start_record(channel, so_sha, str(bundle / target), (bundle / LIBRARY_METADATA).exists())
             if not authorized():
                 raise Denied("stale-session")
             channel.setblocking(True)
-            pid = os.fork()
-            if pid == 0:
-                try:
-                    supervise(channel, lock, bundle, base, launcher, sessions, sid, authorized)
-                finally:
-                    os._exit(0)
+            if 'OBDCLAW_PLATFORM_SUPERVISOR' in os.environ:
+                native_supervisor(channel, lock, bundle, base, launcher, sessions, state,
+                                  sid, device, fingerprint, menu_only, so_sha, contract)
+            else:
+                pid = os.fork()
+                if pid == 0:
+                    try:
+                        supervise(channel, lock, bundle, base, launcher, sessions, sid, authorized, menu_only)
+                    finally:
+                        os._exit(0)
             supervisor_started = True
-        reply(ok=True, pending=True, packageId="OBD", sessionId=sid)
+        reply(ok=True, pending=True, packageId=target.parts[1] if contract else "OBD", sessionId=sid)
     finally:
         if not supervisor_started:
-            release_lock(lock)
+            release_lock(lock, lock_identity)
 
 
 def main(args):
@@ -290,20 +582,28 @@ def main(args):
     os.umask(0o077)
     action = args[0]
     channel = configuration("OBDCLAW_EMDB_V2_AUTHORITY_SOCKET", "/tmp/obdclaw-emdb-v2-authority/control.sock")
-    bundle = Path(args[1]) if action == "ready" and len(args) > 1 else configuration(
+    bundle = Path(args[1]) if action in ("ready", "ready-full") and len(args) > 1 else configuration(
         "OBDCLAW_EMDB_V2_BUNDLE", "/tmp/obdclaw-emdb-v2-candidate")
-    if action == "ready" and len(args) == 6:
-        expected = selection(args[2:])
+    if action == 'check-candidate' and len(args) == 3:
+        bundle = Path(args[1])
+    contract = runtime_contract(bundle)
+    if action in ("ready", "ready-full") and len(args) == 6:
+        expected = selection(args[2:], contract)
         manifest_sha, so_sha = verify_bundle(bundle, expected)
         with authority_socket(channel) as authority:
-            data = json.dumps(dict(expected, action="ready", bundleManifestSha256=manifest_sha,
+            data = json.dumps(dict(expected, action=action, bundleManifestSha256=manifest_sha,
                                    vehicleSoSha256=so_sha), separators=(",", ":")).encode("ascii")
             if authority.send(data) != len(data) or authority.recv(3) != b"OK":
                 return 1
-    elif action == "start-v2":
-        raise Denied("v2-menu-verification-required")
+    elif action == 'check-candidate' and len(args) == 3:
+        bundle = Path(args[1])
+        fields = protected_file(bundle / ('vehicle-v2.record' if contract else 'obd-v2.record'), 256).decode('ascii').splitlines()
+        if len(fields) != 4 or verify_bundle(bundle, selection(fields, contract))[1] != args[2]:
+            raise Denied('v2-candidate-identity-mismatch')
+    elif action == "start-v2" and len(args) == 7:
+        start_session(args[1], selection(args[2:6], contract), Path(args[6]), channel, bundle, False)
     elif action == "menu-verify-v2" and len(args) == 7:
-        start_menu(args[1], selection(args[2:6]), Path(args[6]), channel, bundle)
+        start_session(args[1], selection(args[2:6], contract), Path(args[6]), channel, bundle, True)
     else:
         raise Denied("invalid-v2-selection")
     return 0
@@ -316,4 +616,4 @@ if __name__ == "__main__":
         reply(ok=False, error=str(error))
     except (OSError, ValueError):
         reply(ok=False, error="v2-control-unavailable")
-    sys.exit(1 if sys.argv[1:2] == ["ready"] else 0)
+    sys.exit(1 if sys.argv[1:2] in (["ready"], ["ready-full"], ['check-candidate']) else 0)

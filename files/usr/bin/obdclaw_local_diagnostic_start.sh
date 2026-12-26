@@ -12,9 +12,35 @@ fail(){ printf '{"ok":false,"error":"%s"}\n' "$1";exit 0; }
 safe_id(){ case "$1" in ''|*[!A-Za-z0-9_-]*)return 1;;esac;[ "${#1}" -le 128 ]; }
 safe_relative(){ case "$1" in ''|/*|*..*|*[!A-Za-z0-9_./-]*)return 1;;esac;[ "${#1}" -le 256 ]; }
 v2_positive(){ case "$1" in ''|0*|*[!0-9]*)return 1;;esac;[ "${#1}" -le 16 ]; }
+canonical_id(){ printf '%s\n' "$1" | LC_ALL=C grep -Eq '^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+$'; }
+generic_registry_valid(){
+    [ "$candidate_runtime_profile" = svci.vehicle-runtime.arm64.v1 ] || return 1
+    canonical_id "$candidate_asset_package" && canonical_id "$candidate_resource_id" &&
+        canonical_id "$candidate_library_resource_id" || return 1
+    [ "$candidate_resource_id" != "$candidate_library_resource_id" ] || return 1
+    safe_relative "$candidate_cipher_path" && safe_relative "$candidate_library_cipher_path" || return 1
+    case "$candidate_cipher_path" in *.emdb) ;;*) return 1;; esac
+    case "$candidate_library_cipher_path" in */libscan.so.emdb) ;;*) return 1;; esac
+    case "$candidate_cipher_path" in "$candidate_target"/*) ;;*) return 1;; esac
+    [ "$candidate_target/libscan.so.emdb" = "$candidate_library_cipher_path" ] || return 1
+    v2_positive "$candidate_issue_serial" && v2_positive "$candidate_cipher_size" || return 1
+    [ "${#candidate_cipher_sha}" -eq 64 ] &&
+        case "$candidate_cipher_sha" in *[!0-9a-f]*) return 1;; esac
+    v2_positive "$candidate_library_issue_serial" && v2_positive "$candidate_library_plain_size" || return 1
+    [ "$candidate_library_plain_size" -ge 64 ] && [ "$candidate_library_plain_size" -le 281474976645120 ] || return 1
+    [ "$candidate_library_cipher_size" -eq $((56 + candidate_library_plain_size + 16 * ((candidate_library_plain_size + 65535) / 65536))) ] || return 1
+    [ "${#candidate_library_cipher_sha}" -eq 64 ] && [ "${#candidate_library_plain_sha}" -eq 64 ] || return 1
+    case "$candidate_library_cipher_sha$candidate_library_plain_sha" in *[!0-9a-f]*) return 1;; esac
+    return 0
+}
 load_v2_candidate(){
-    candidate_package OBD || return 1
-    v2_registry="$candidate_dir/obd-v2.record"
+    local selected_id="${1:-OBD}"
+    candidate_package "$selected_id" || return 1
+    if [ "$selected_id" = OBD ]; then
+        v2_registry="$candidate_dir/obd-v2.record"
+    else
+        v2_registry="$candidate_dir/vehicle-v2.record"
+    fi
     [ -x "$v2_controller" ] && [ -f "$v2_registry" ] && [ ! -L "$v2_registry" ] || return 1
     # The controller verifies root ownership and mode 0400/0600. Minimal 410
     # images do not provide the stat utility.
@@ -31,11 +57,25 @@ load_v2_candidate(){
     [ "$v2_serial" -le 9007199254740991 ] && [ "$v2_size" -ge 73 ] && [ "$v2_size" -le 281543696121896 ] || return 1
     case "$v2_sha" in *[!a-f0-9]*) return 1;; esac
     [ "${#v2_sha}" -eq 64 ] || return 1
-    [ "$candidate_target" = OBD/OBD/V10.12 ] &&
-        [ "$candidate_resource" = OBD/OBD/V10.12/EN_DATA.emdb ] || return 1
-    v2_launchable=false; v2_authorization=unavailable
+    if [ "$selected_id" = OBD ]; then
+        [ "$candidate_target" = OBD/OBD/V10.12 ] &&
+            [ "$candidate_resource" = OBD/OBD/V10.12/EN_DATA.emdb ] || return 1
+    else
+        generic_registry_valid || return 1
+    fi
+    if [ "$selected_id" = OBD ]; then
+        candidate_asset_package="$v2_asset"; candidate_issue_serial="$v2_serial"
+        candidate_cipher_size="$v2_size"; candidate_cipher_sha="$v2_sha"
+    fi
+    v2_asset="$candidate_asset_package"; v2_serial="$candidate_issue_serial"
+    v2_size="$candidate_cipher_size"; v2_sha="$candidate_cipher_sha"
+    v2_launchable=false; v2_authorization=unavailable; v2_scope=""
     if "$v2_controller" ready "$candidate_dir" "$v2_asset" "$v2_serial" "$v2_size" "$v2_sha" >/dev/null 2>&1; then
         v2_launchable=true; v2_authorization=authorized
+        v2_scope="${candidate_asset_package}.menu.v1"
+        if "$v2_controller" ready-full "$candidate_dir" "$v2_asset" "$v2_serial" "$v2_size" "$v2_sha" >/dev/null 2>&1; then
+            v2_scope="${candidate_asset_package}.full.v1"
+        fi
     fi
     return 0
 }
@@ -68,6 +108,20 @@ candidate_package(){
     candidate_resource="$(sed -n '4p' "$registry")"
     candidate_digest="$(sed -n '5p' "$registry")"
     candidate_so_digest="$(sed -n '6p' "$registry")"
+    candidate_runtime_profile="$(sed -n '7p' "$registry")"
+    candidate_asset_package="$(sed -n '8p' "$registry")"
+    candidate_resource_id="$(sed -n '9p' "$registry")"
+    candidate_issue_serial="$(sed -n '10p' "$registry")"
+    candidate_cipher_size="$(sed -n '11p' "$registry")"
+    candidate_cipher_sha="$(sed -n '12p' "$registry")"
+    candidate_cipher_path="$(sed -n '13p' "$registry")"
+    candidate_library_resource_id="$(sed -n '14p' "$registry")"
+    candidate_library_cipher_path="$(sed -n '15p' "$registry")"
+    candidate_library_issue_serial="$(sed -n '16p' "$registry")"
+    candidate_library_cipher_size="$(sed -n '17p' "$registry")"
+    candidate_library_cipher_sha="$(sed -n '18p' "$registry")"
+    candidate_library_plain_size="$(sed -n '19p' "$registry")"
+    candidate_library_plain_sha="$(sed -n '20p' "$registry")"
     safe_id "$candidate_stage" && safe_relative "$candidate_version" &&
         safe_relative "$candidate_target" && safe_relative "$candidate_resource" || return 1
     [ "${candidate_target##*/}" = "$candidate_version" ] || return 1
@@ -99,7 +153,15 @@ if [ "$action" = start-v2 ] || [ "$action" = menu-verify-v2 ]; then
     [ "$#" -eq 6 ] && safe_id "$sid" || fail invalid-v2-selection
     [ -r "$sessions/$sid" ] || fail unknown-session
     [ "$(cat "$base/tmp/mobile-resource/active-session" 2>/dev/null || true)" = "$sid" ] || fail stale-session
-    load_v2_candidate && [ "$v2_launchable" = true ] || fail v2-start-unavailable
+    requested_v2_id="${OBDCLAW_V2_APP_ID:-OBD}"
+    load_v2_candidate "$requested_v2_id" && [ "$v2_launchable" = true ] || fail v2-start-unavailable
+    [ "$requested_v2_id" = OBD ] || {
+        [ "${OBDCLAW_V2_TARGET:-}" = "${candidate_target%/*}" ] &&
+        [ "${OBDCLAW_V2_VERSION:-}" = "$candidate_version" ] &&
+        [ "${OBDCLAW_V2_RESOURCE_PATH:-}" = "$candidate_resource" ] &&
+        [ "${OBDCLAW_V2_RESOURCE_ID:-}" = "$candidate_resource_id" ] &&
+        [ "${OBDCLAW_V2_CIPHER_PATH:-}" = "$candidate_cipher_path" ] || fail package-selection-changed
+    }
     requested_sha="$(printf '%s' "$6" | tr 'A-F' 'a-f')"
     [ "$3" = "$v2_asset" ] && [ "$4" = "$v2_serial" ] &&
         [ "$5" = "$v2_size" ] && [ "$requested_sha" = "$v2_sha" ] || fail package-selection-changed
@@ -139,12 +201,17 @@ case "$action" in
             [ "$alias_id" != "$package_id" ] || continue
             [ "$alias_id" != OBD ] || continue
             candidate_package "$alias_id" || continue
-            printf '%s{"id":"%s","version":"%s","launchable":true,"resourcePath":"%s"}' "$separator" "$alias_id" "$candidate_version" "$candidate_resource"
+            if [ "$candidate_runtime_profile" = svci.vehicle-runtime.arm64.v1 ] && load_v2_candidate "$alias_id"; then
+                printf '%s{"id":"%s","target":"%s","version":"%s","runtimeProfile":"%s","launchable":%s,"authorizationStatus":"%s","authorizationScope":"%s","resourcePath":"%s","resourceIdentity":{"formatVersion":2,"packageId":"%s","resourceId":"%s","issueSerial":%s,"size":%s,"sha256":"%s"},"libraryIdentity":{"schema":"obdclaw.encrypted-vehicle.v1","packageId":"%s","resourceId":"%s","abi":"arm64-v8a","issueSerial":%s,"plainSize":64,"cipherSize":%s,"plainSha256":"%s","cipherSha256":"%s","formatVersion":2,"blockSize":65536}}' \
+                    "$separator" "$alias_id" "${candidate_target%/*}" "$candidate_version" "$candidate_runtime_profile" "$v2_launchable" "$v2_authorization" "$v2_scope" "$candidate_resource" "$v2_asset" "$candidate_resource_id" "$v2_serial" "$v2_size" "$v2_sha" "$v2_asset" "$candidate_library_resource_id" "${candidate_library_issue_serial:-1}" "${candidate_library_cipher_size:-1}" "$candidate_so_digest" "${candidate_library_cipher_sha:-$candidate_so_digest}"
+            else
+                printf '%s{"id":"%s","target":"%s","version":"%s","launchable":true,"resourcePath":"%s"}' "$separator" "$alias_id" "${candidate_target%/*}" "$candidate_version" "$candidate_resource"
+            fi
             separator=,
         done
-        if load_v2_candidate; then
-            printf '%s{"id":"OBD","target":"OBD/OBD","version":"V10.12","launchable":%s,"authorizationStatus":"%s","resourcePath":"OBD/OBD/V10.12/EN_DATA.emdb","resourceIdentity":{"formatVersion":2,"packageId":"%s","resourceId":"obd.mdb.en_data","issueSerial":%s,"size":%s,"sha256":"%s"}}' \
-                "$separator" "$v2_launchable" "$v2_authorization" "$v2_asset" "$v2_serial" "$v2_size" "$v2_sha"
+        if load_v2_candidate OBD; then
+            printf '%s{"id":"OBD","target":"OBD/OBD","version":"V10.12","launchable":%s,"authorizationStatus":"%s","authorizationScope":"%s","resourcePath":"OBD/OBD/V10.12/EN_DATA.emdb","resourceIdentity":{"formatVersion":2,"packageId":"%s","resourceId":"obd.mdb.en_data","issueSerial":%s,"size":%s,"sha256":"%s"}}' \
+                "$separator" "$v2_launchable" "$v2_authorization" "$v2_scope" "$v2_asset" "$v2_serial" "$v2_size" "$v2_sha"
         fi
         printf ']}\n';exit 0;;
     start|menu-verify) ;;

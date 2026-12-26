@@ -47,6 +47,7 @@ session_id=""
 
 reply() { printf 'Content-Type: application/json\r\nCache-Control: no-store\r\n\r\n%s\n' "$1"; exit 0; }
 safe_id() { case "$1" in ''|*[!A-Za-z0-9_-]*) return 1;; esac; [ "${#1}" -le 128 ]; }
+safe_relative() { case "$1" in ''|/*|*..*|*[!A-Za-z0-9_./+-]*) return 1;; esac; [ "${#1}" -le 256 ]; }
 safe_share_type() { case "$1" in ''|*[!A-Za-z0-9_]*) return 1;; esac; [ "${#1}" -le 64 ]; }
 safe_resource_path() { case "$1" in ''|*..*|*[!A-Za-z0-9_.-]*) return 1;; esac; [ "${#1}" -le 128 ]; }
 safe_base64() { case "$1" in ''|*[!A-Za-z0-9+/=]*) return 1;; esac; [ "$((${#1} % 4))" -eq 0 ] && [ "${#1}" -le 360000 ]; }
@@ -428,7 +429,7 @@ if [ "$action" = OPEN_SESSION ]; then
     reply "$(status_reply "$session_id")"
 fi
 
-case "$action" in STATUS|NEXT_FRAME|ACK_FRAME|REJECT_FRAME|CANCEL|UI_SELECT|RESOURCE_NEXT|RESOURCE_REPLY|VCI_CONNECT_BT|VCI_DISCONNECT|VCI_OPERATION|PACKAGE_LIST|START_PACKAGE|START_MENU_VERIFY|START_PACKAGE_V2|START_MENU_VERIFY_V2) ;; *) reply '{"ok":false,"error":"malformed-request"}';; esac
+case "$action" in STATUS|DIAGNOSTIC_TRACE|NEXT_FRAME|ACK_FRAME|REJECT_FRAME|CANCEL|UI_SELECT|RESOURCE_NEXT|RESOURCE_REPLY|VCI_CONNECT_BT|VCI_DISCONNECT|VCI_OPERATION|PACKAGE_LIST|START_PACKAGE|START_MENU_VERIFY|START_PACKAGE_V2|START_MENU_VERIFY_V2) ;; *) reply '{"ok":false,"error":"malformed-request"}';; esac
 session_id="${body#sessionId=}"
 session_id="${session_id%%&*}"
 session_id="$(url_decode "$session_id")"
@@ -441,6 +442,32 @@ valid_fingerprint "$phone_fingerprint" && [ -s "$PHONE_TRUSTED_DIR/$phone_finger
 
 case "$action" in
     STATUS) reply "$(status_reply "$session_id")" ;;
+    DIAGNOSTIC_TRACE)
+        # Report only bounded stage markers. Never send raw protocol frames,
+        # encrypted resources, authority material, or arbitrary log lines.
+        trace_root="${OBDCLAW_RUNNER_LOG_DIR:-${RUNNER_TMP_DIR%/tmp}/logs}"
+        broker_log="$trace_root/vci-broker.log"
+        runner_log="$trace_root/runner.log"
+        trace_broker_attached=false; trace_preflight=false; trace_preflight_failed=false
+        trace_type_relay=false; trace_resource_requested=false; trace_resource_failed=false
+        trace_serial=unknown
+        if [ -r "$broker_log" ]; then
+            tail -n 1200 "$broker_log" | grep -Fq 'VCI broker runner attached' && trace_broker_attached=true || true
+            tail -n 1200 "$broker_log" | grep -Fq 'VCI platform preflight complete version=1/1 type=1/1 state=1/1' && trace_preflight=true || true
+            tail -n 1200 "$broker_log" | grep -Fq 'VCI platform preflight failed' && trace_preflight_failed=true || true
+            tail -n 1200 "$broker_log" | grep -Fq 'VCI RX_LICENSED_TYPE ' && trace_type_relay=true || true
+        fi
+        if [ -r "$runner_log" ]; then
+            trace_seed="$(tail -n 1200 "$runner_log" | grep -F 'headless seeded PT_START apk_contract' | tail -n 1 || true)"
+            case "$trace_seed" in
+                *' serial=A30M-WF3BW9P '*) trace_serial=attested;;
+                *' serial= '*) trace_serial=empty;;
+            esac
+            tail -n 1200 "$runner_log" | grep -Fq 'mobile-resource/request.' && trace_resource_requested=true || true
+            tail -n 1200 "$runner_log" | grep -Fq 'EN_DATA.MDB open failed' && trace_resource_failed=true || true
+        fi
+        reply "{\"ok\":true,\"brokerAttached\":$trace_broker_attached,\"preflightComplete\":$trace_preflight,\"preflightFailed\":$trace_preflight_failed,\"typeRelayed\":$trace_type_relay,\"runnerSerial\":\"$trace_serial\",\"resourceRequested\":$trace_resource_requested,\"resourceOpenFailed\":$trace_resource_failed}"
+        ;;
     PACKAGE_LIST|START_PACKAGE|START_MENU_VERIFY)
         starter="${OBDCLAW_DIAGNOSTIC_STARTER:-/usr/bin/obdclaw_local_diagnostic_start.sh}"
         [ -x "$starter" ] || reply '{"ok":false,"error":"package-start-unavailable"}'
@@ -465,15 +492,21 @@ case "$action" in
         [ "$content_length" -le 2048 ] || error_400 invalid-v2-selection
         unique_form_field sessionId && [ "$field_value" = "$session_id" ] || error_400 invalid-v2-selection
         unique_form_field action && [ "$field_value" = "$action" ] || error_400 invalid-v2-selection
-        unique_form_field packageId && [ "$field_value" = OBD ] || error_400 invalid-v2-selection
-        unique_form_field expectedTarget && [ "$field_value" = OBD/OBD ] || error_400 invalid-v2-selection
-        unique_form_field expectedVersion && [ "$field_value" = V10.12 ] || error_400 invalid-v2-selection
-        unique_form_field expectedResourcePath && [ "$field_value" = OBD/OBD/V10.12/EN_DATA.emdb ] || error_400 invalid-v2-selection
-        unique_form_field cipherPath && [ "$field_value" = OBD-v7.emdb ] || error_400 invalid-v2-selection
+        unique_form_field packageId && requested_v2_package="$field_value" || error_400 invalid-v2-selection
+        safe_id "$requested_v2_package" || error_400 invalid-v2-selection
+        unique_form_field expectedTarget && requested_v2_target="$field_value" || error_400 invalid-v2-selection
+        safe_relative "$requested_v2_target" || error_400 invalid-v2-selection
+        unique_form_field expectedVersion && requested_v2_version="$field_value" || error_400 invalid-v2-selection
+        safe_relative "$requested_v2_version" || error_400 invalid-v2-selection
+        unique_form_field expectedResourcePath && requested_v2_resource="$field_value" || error_400 invalid-v2-selection
+        safe_relative "$requested_v2_resource" || error_400 invalid-v2-selection
+        unique_form_field cipherPath && requested_v2_cipher="$field_value" || error_400 invalid-v2-selection
+        safe_relative "$requested_v2_cipher" || error_400 invalid-v2-selection
         unique_form_field assetPackageId && asset_package_id="$field_value" || error_400 invalid-v2-selection
         case "$asset_package_id" in ''|*[!a-z0-9_.]*) error_400 invalid-v2-selection;; esac
         [ "${#asset_package_id}" -le 128 ] || error_400 invalid-v2-selection
-        unique_form_field resourceId && [ "$field_value" = obd.mdb.en_data ] || error_400 invalid-v2-selection
+        unique_form_field resourceId && requested_v2_resource_id="$field_value" || error_400 invalid-v2-selection
+        case "$requested_v2_resource_id" in ''|*[!a-z0-9_.]*) error_400 invalid-v2-selection;; esac
         unique_form_field issueSerial && issue_serial="$field_value" && valid_number "$issue_serial" || error_400 invalid-v2-selection
         unique_form_field cipherSize && cipher_size="$field_value" && valid_number "$cipher_size" || error_400 invalid-v2-selection
         unique_form_field cipherSha256 && cipher_sha256="$field_value" && valid_hash "$cipher_sha256" || error_400 invalid-v2-selection
@@ -484,7 +517,10 @@ case "$action" in
         [ -x "$starter" ] || reply '{"ok":false,"error":"package-start-unavailable"}'
         mode=start-v2
         [ "$action" != START_MENU_VERIFY_V2 ] || mode=menu-verify-v2
-        response="$("$starter" "$mode" "$session_id" "$asset_package_id" "$issue_serial" "$cipher_size" "$cipher_sha256")" ||
+        response="$(OBDCLAW_V2_APP_ID="$requested_v2_package" OBDCLAW_V2_PACKAGE_ID="$asset_package_id" OBDCLAW_V2_TARGET="$requested_v2_target" \
+            OBDCLAW_V2_VERSION="$requested_v2_version" OBDCLAW_V2_RESOURCE_PATH="$requested_v2_resource" \
+            OBDCLAW_V2_RESOURCE_ID="$requested_v2_resource_id" OBDCLAW_V2_CIPHER_PATH="$requested_v2_cipher" \
+            "$starter" "$mode" "$session_id" "$asset_package_id" "$issue_serial" "$cipher_size" "$cipher_sha256")" ||
             reply '{"ok":false,"error":"v2-start-unavailable"}'
         [ -n "$response" ] || reply '{"ok":false,"error":"v2-start-unavailable"}'
         reply "$response"
