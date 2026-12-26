@@ -128,7 +128,11 @@ candidate_package(){
     [ "${#candidate_digest}" -eq 64 ] && [ "${#candidate_so_digest}" -eq 64 ] || return 1
     case "$candidate_digest$candidate_so_digest" in *[!0-9a-f]*)return 1;;esac
     case "$candidate_target" in */"$candidate_id"/*|*/DG_*/*) ;;*)return 1;;esac
-    [ "$candidate_resource" = "$candidate_target/EN_DATA.emdb" ] || return 1
+    if [ "$candidate_runtime_profile" = svci.vehicle-runtime.arm64.v1 ]; then
+        generic_registry_valid || return 1
+    else
+        [ "$candidate_resource" = "$candidate_target/EN_DATA.emdb" ] || return 1
+    fi
     candidate_dir="$candidates/$candidate_stage"
     candidate_error=package-integrity-failed
     [ -f "$candidate_dir/checksums.sha256" ] && [ -f "$candidate_dir/verified.sha256" ] &&
@@ -202,8 +206,8 @@ case "$action" in
             [ "$alias_id" != OBD ] || continue
             candidate_package "$alias_id" || continue
             if [ "$candidate_runtime_profile" = svci.vehicle-runtime.arm64.v1 ] && load_v2_candidate "$alias_id"; then
-                printf '%s{"id":"%s","target":"%s","version":"%s","runtimeProfile":"%s","launchable":%s,"authorizationStatus":"%s","authorizationScope":"%s","resourcePath":"%s","resourceIdentity":{"formatVersion":2,"packageId":"%s","resourceId":"%s","issueSerial":%s,"size":%s,"sha256":"%s"},"libraryIdentity":{"schema":"obdclaw.encrypted-vehicle.v1","packageId":"%s","resourceId":"%s","abi":"arm64-v8a","issueSerial":%s,"plainSize":64,"cipherSize":%s,"plainSha256":"%s","cipherSha256":"%s","formatVersion":2,"blockSize":65536}}' \
-                    "$separator" "$alias_id" "${candidate_target%/*}" "$candidate_version" "$candidate_runtime_profile" "$v2_launchable" "$v2_authorization" "$v2_scope" "$candidate_resource" "$v2_asset" "$candidate_resource_id" "$v2_serial" "$v2_size" "$v2_sha" "$v2_asset" "$candidate_library_resource_id" "${candidate_library_issue_serial:-1}" "${candidate_library_cipher_size:-1}" "$candidate_so_digest" "${candidate_library_cipher_sha:-$candidate_so_digest}"
+                printf '%s{"id":"%s","target":"%s","version":"%s","runtimeProfile":"%s","launchable":%s,"authorizationStatus":"%s","authorizationScope":"%s","resourcePath":"%s","resourceIdentity":{"formatVersion":2,"packageId":"%s","resourceId":"%s","issueSerial":%s,"size":%s,"sha256":"%s"},"libraryIdentity":{"schema":"obdclaw.encrypted-vehicle.v1","packageId":"%s","resourceId":"%s","abi":"arm64-v8a","issueSerial":%s,"plainSize":%s,"cipherSize":%s,"plainSha256":"%s","cipherSha256":"%s","formatVersion":2,"blockSize":65536}}' \
+                    "$separator" "$alias_id" "${candidate_target%/*}" "$candidate_version" "$candidate_runtime_profile" "$v2_launchable" "$v2_authorization" "$v2_scope" "$candidate_resource" "$v2_asset" "$candidate_resource_id" "$v2_serial" "$v2_size" "$v2_sha" "$v2_asset" "$candidate_library_resource_id" "${candidate_library_issue_serial:-1}" "${candidate_library_plain_size:-64}" "${candidate_library_cipher_size:-1}" "${candidate_library_plain_sha:-$candidate_so_digest}" "${candidate_library_cipher_sha:-$candidate_so_digest}"
             else
                 printf '%s{"id":"%s","target":"%s","version":"%s","launchable":true,"resourcePath":"%s"}' "$separator" "$alias_id" "${candidate_target%/*}" "$candidate_version" "$candidate_resource"
             fi

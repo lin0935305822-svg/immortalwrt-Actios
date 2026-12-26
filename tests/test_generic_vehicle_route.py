@@ -95,8 +95,7 @@ esac
         registry.write_text('\n'.join(lines) + '\n')
         result = self.call('list', '1' * 32)
         self.assertEqual(result.returncode, 0)
-        row = next(item for item in json.loads(result.stdout)['packages'] if item['id'] == 'USAFORD')
-        self.assertNotIn('runtimeProfile', row)
+        self.assertFalse(any(item['id'] == 'USAFORD' for item in json.loads(result.stdout)['packages']))
 
     def test_generic_start_requires_a_valid_session_before_controller(self):
         self.env['OBDCLAW_V2_APP_ID'] = 'USAFORD'
