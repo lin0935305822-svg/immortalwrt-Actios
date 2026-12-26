@@ -97,6 +97,39 @@ esac
         self.assertEqual(result.returncode, 0)
         self.assertFalse(any(item['id'] == 'USAFORD' for item in json.loads(result.stdout)['packages']))
 
+    def use_generic_primary(self):
+        target = self.base / 'vehicles/America/USAFORD/V10.12'
+        target.mkdir(parents=True)
+        (target / 'libscan.so.emdb').write_bytes(b'ford encrypted so')
+        (self.base / 'bundle_manifest.json').write_text(json.dumps(dict(
+            vehicleVersionDir='America/USAFORD/V10.12', runtimeProfile='svci.vehicle-runtime.arm64.v1')))
+
+    def test_generic_primary_keeps_its_complete_qualified_registry_row(self):
+        self.use_generic_primary()
+        result = self.call('list', '1' * 32)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        rows = [row for row in json.loads(result.stdout)['packages'] if row['id'] == 'USAFORD']
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]['runtimeProfile'], 'svci.vehicle-runtime.arm64.v1')
+        self.assertEqual(rows[0]['target'], 'America/USAFORD')
+        self.assertEqual(rows[0]['resourceIdentity']['issueSerial'], 7)
+        self.assertEqual(rows[0]['libraryIdentity']['issueSerial'], 19)
+
+    def test_invalid_generic_primary_does_not_become_a_legacy_launchable_row(self):
+        self.use_generic_primary()
+        registry = self.candidates / 'registry/USAFORD'
+        for mode in ('unknown-profile', 'missing-registry'):
+            with self.subTest(mode=mode):
+                if mode == 'unknown-profile':
+                    lines = registry.read_text().splitlines()
+                    lines[6] = 'unknown.profile'
+                    registry.write_text('\n'.join(lines) + '\n')
+                else:
+                    registry.unlink()
+                result = self.call('list', '1' * 32)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertFalse(any(row['id'] == 'USAFORD' for row in json.loads(result.stdout)['packages']))
+
     def test_generic_start_requires_a_valid_session_before_controller(self):
         self.env['OBDCLAW_V2_APP_ID'] = 'USAFORD'
         self.env['OBDCLAW_V2_TARGET'] = 'America/USAFORD'

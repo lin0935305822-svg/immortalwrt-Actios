@@ -83,6 +83,7 @@ load_package(){
     [ -s "$base/bundle_manifest.json" ] || fail runtime-missing
     [ -x "$base/bin/launch_real_package_runner.sh" ] || [ -x "$base/bin/launch_selected_vehicle_runner.sh" ] || fail runtime-missing
     version_dir="$(sed -n 's/.*"vehicleVersionDir"[[:space:]]*:[[:space:]]*"\([A-Za-z0-9_./-]*\)".*/\1/p' "$base/bundle_manifest.json")"
+    runtime_profile="$(sed -n 's/.*"runtimeProfile"[[:space:]]*:[[:space:]]*"\([A-Za-z0-9_.-]*\)".*/\1/p' "$base/bundle_manifest.json")"
     case "$version_dir" in ''|/*|*..*)fail invalid-runtime-manifest;;esac
     [ -s "$base/vehicles/$version_dir/libscan.so" ] || [ -s "$base/vehicles/$version_dir/libscan.so.emdb" ] || fail package-missing
     package_parent="${version_dir%/*}";package_id="${package_parent##*/}";package_version="${version_dir##*/}"
@@ -131,6 +132,7 @@ candidate_package(){
     if [ "$candidate_runtime_profile" = svci.vehicle-runtime.arm64.v1 ]; then
         generic_registry_valid || return 1
     else
+        [ -z "$candidate_runtime_profile" ] || return 1
         [ "$candidate_resource" = "$candidate_target/EN_DATA.emdb" ] || return 1
     fi
     candidate_dir="$candidates/$candidate_stage"
@@ -195,14 +197,14 @@ case "$action" in
     list)
         printf '{"ok":true,"packages":['
         separator=""
-        if [ "$package_id" != OBD ]; then
+        if [ "$package_id" != OBD ] && [ -z "$runtime_profile" ]; then
             printf '{"id":"%s","version":"%s","launchable":true}' "$package_id" "$package_version"
             separator=,
         fi
         for registry in "$candidates"/registry/*;do
             [ -f "$registry" ] || continue
             alias_id="${registry##*/}"
-            [ "$alias_id" != "$package_id" ] || continue
+            [ "$alias_id" != "$package_id" ] || [ -n "$runtime_profile" ] || continue
             [ "$alias_id" != OBD ] || continue
             candidate_package "$alias_id" || continue
             if [ "$candidate_runtime_profile" = svci.vehicle-runtime.arm64.v1 ] && load_v2_candidate "$alias_id"; then
