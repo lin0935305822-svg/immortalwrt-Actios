@@ -162,6 +162,27 @@ call_v2() {
 printf '%s\n' "$second_session" >"$tmp/v2-runtime/tmp/mobile-resource/active-session"
 fields='packageId=OBD&expectedTarget=OBD%2FOBD&expectedVersion=V10.12&expectedResourcePath=OBD%2FOBD%2FV10.12%2FEN_DATA.emdb&assetPackageId=obdclaw.obd&resourceId=obd.mdb.en_data&cipherPath=OBD-v7.emdb&cipherSize=3797458'
 v2="sessionId=$second_session&$fields&issueSerial=7&cipherSha256=$sha"
+cat >"$tmp/route-starter" <<'EOF'
+#!/bin/sh
+set -eu
+[ "$3" = obdclaw.europe.vw ]
+printf '%s %s %s\n' "$1" "$OBDCLAW_V2_ENTRY" "$OBDCLAW_V2_SOURCE_VERSION"
+EOF
+chmod 700 "$tmp/route-starter"
+vw_form="sessionId=$second_session&packageId=VW&expectedTarget=Europe%2FVW&expectedVersion=V10.12&expectedResourcePath=Europe%2FVW%2FV10.12%2FEN_DATA.emdb&assetPackageId=obdclaw.europe.vw&resourceId=vehicle.europe.vw.mdb.en_data&cipherPath=Europe%2FVW%2FV10.12%2FEN_DATA.emdb&cipherSize=1024&issueSerial=1&cipherSha256=$sha"
+for entry in DG_AUDI DG_VW; do
+    route="$vw_form&entry=Europe%2F$entry&sourceVersion=V15.60"
+    response="$(OBDCLAW_DIAGNOSTIC_STARTER="$tmp/route-starter" call "$route&action=START_PACKAGE_V2")"
+    printf '%s' "$response" | grep -Fq "start-v2 Europe/$entry V15.60"
+    response="$(OBDCLAW_DIAGNOSTIC_STARTER="$tmp/route-starter" call "$route&action=START_MENU_VERIFY_V2")"
+    printf '%s' "$response" | grep -Fq "menu-verify-v2 Europe/$entry V15.60"
+done
+for invalid in '' 'entry=Europe%2FDG_AUDI' 'entry=Europe%2FDG_SEAT&sourceVersion=V15.60' \
+    'entry=Europe%2FDG_AUDI&sourceVersion=V10.12' 'entry=Europe%2FDG_AUDI&entry=Europe%2FDG_VW&sourceVersion=V15.60' \
+    'entry=Europe%2FDG_VW&sourceVersion=V15.60&sourceVersion=V15.60'; do
+    response="$(call "$vw_form&$invalid&action=START_PACKAGE_V2")"
+    printf '%s' "$response" | grep -Fq '"error":"invalid-v2-selection"'
+done
 response="$(call_v2 "sessionId=$second_session&action=PACKAGE_LIST")"
 printf '%s' "$response" | grep -Fq '"id":"DG_OBD"'
 case "$response" in *'"resourceIdentity"'*) exit 1;; esac

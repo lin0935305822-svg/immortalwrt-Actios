@@ -505,6 +505,18 @@ case "$action" in
         unique_form_field assetPackageId && asset_package_id="$field_value" || error_400 invalid-v2-selection
         case "$asset_package_id" in ''|*[!a-z0-9_.]*) error_400 invalid-v2-selection;; esac
         [ "${#asset_package_id}" -le 128 ] || error_400 invalid-v2-selection
+        unset OBDCLAW_V2_ENTRY OBDCLAW_V2_SOURCE_VERSION
+        if [ "$asset_package_id" = obdclaw.europe.vw ]; then
+            [ "$requested_v2_target" = Europe/VW ] && [ "$requested_v2_version" = V10.12 ] ||
+                error_400 invalid-v2-selection
+            unique_form_field entry || error_400 invalid-v2-selection
+            case "$field_value" in
+                Europe/DG_VW|Europe/DG_AUDI) export OBDCLAW_V2_ENTRY="$field_value";;
+                *) error_400 invalid-v2-selection;;
+            esac
+            unique_form_field sourceVersion && [ "$field_value" = V15.60 ] || error_400 invalid-v2-selection
+            export OBDCLAW_V2_SOURCE_VERSION="$field_value"
+        fi
         unique_form_field resourceId && requested_v2_resource_id="$field_value" || error_400 invalid-v2-selection
         case "$requested_v2_resource_id" in ''|*[!a-z0-9_.]*) error_400 invalid-v2-selection;; esac
         unique_form_field issueSerial && issue_serial="$field_value" && valid_number "$issue_serial" || error_400 invalid-v2-selection
@@ -539,6 +551,10 @@ case "$action" in
         ;;
     CANCEL)
         rm -f "$session_file"
+        if [ -d /tmp/obdclaw-claw ]; then
+            "${OBDCLAW_EMDB_V2_CONTROLLER:-/usr/libexec/obdclaw-emdb-v2-control}" \
+                discard-vw-dat "$session_id" >/dev/null || echo "Claw session cleanup failed" >&2
+        fi
         [ "$(cat "$MOBILE_RESOURCE_DIR/active-session" 2>/dev/null || true)" != "$session_id" ] || rm -f "$MOBILE_RESOURCE_DIR/active-session" "$MOBILE_RESOURCE_DIR/request" "$MOBILE_RESOURCE_DIR/response"
         reply '{"ok":true,"cancelled":true}'
         ;;

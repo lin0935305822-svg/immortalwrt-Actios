@@ -13,6 +13,7 @@ import stat
 import struct
 import subprocess
 import sys
+import tempfile
 import time
 
 TARGET = Path("OBD/OBD/V10.12/libscan.so")
@@ -30,6 +31,9 @@ HEX64 = re.compile(r"[0-9a-f]{64}")
 SESSION = re.compile(r"[0-9a-f]{32}")
 PACKAGE = re.compile(r"[a-z][a-z0-9_]*(?:\.[a-z0-9_]+)+")
 VEHICLE_PROFILE = 'svci.vehicle-runtime.arm64.v1'
+CLAW_SESSIONS = Path('/tmp/obdclaw-claw')
+CLAW_POLICY = Path('/etc/obdclaw-claw')
+CLAW_PROOF = Path('/usr/libexec/obdclaw_platform_proof')
 
 
 def runtime_contract(bundle):
@@ -510,6 +514,95 @@ def supervise(channel, lock, bundle, base, launcher, sessions, sid, authorized, 
             release_lock(lock)
 
 
+def publish_claw_file(path, data):
+    # Keep the first value for this session. Exact retries are idempotent.
+    with tempfile.NamedTemporaryFile(dir=CLAW_SESSIONS) as pending:
+        pending.write(data)
+        pending.flush()
+        try:
+            os.link(pending.name, path)
+        except FileExistsError:
+            if protected_file(path, 1105) != data:
+                raise Denied('vw-entry-mismatch')
+
+
+def discard_vw_dat(sid):
+    if not SESSION.fullmatch(sid):
+        raise Denied('invalid-session')
+    try:
+        if not stat.S_ISDIR(protected_metadata(CLAW_SESSIONS).st_mode):
+            raise Denied('v2-unsafe-local-path')
+    except FileNotFoundError:
+        return
+    for suffix in ('.entry', '.dat'):
+        (CLAW_SESSIONS / (sid + suffix)).unlink(missing_ok=True)
+
+
+def stage_vw_dat(dat):
+    """Root issuer transport only. The phone supplies neither DAT nor ProductSN."""
+    message, separator, signature = dat.partition(b'\n')
+    fields = message.split(b'|')
+    if (not separator or not 1 <= len(message) <= 1024 or not 64 <= len(signature) <= 80
+            or len(fields) != 19 or fields[0] != b'CLAWDAT1' or fields[1] not in (b'DG_AUDI', b'DG_VW')
+            or fields[2:6] != [b'obdclaw.europe.vw', b'V15.60', b'V10.12', b'arm64-v8a']
+            or not re.fullmatch(rb'[A-Za-z0-9_-]{1,64}', fields[6])):
+        raise Denied('invalid-vw-claw-dat')
+    sid = fields[8].decode('ascii')
+    state = configuration("OBDCLAW_CONTROL_STATE_DIR", "/overlay/obdclaw/local-control")
+    sessions = configuration("OBDCLAW_RUNNER_SESSION_DIR", "/tmp/obdclaw-runner-sessions")
+    base = configuration("OBDCLAW_DIAGNOSTIC_BASE", "/tmp/obdclaw-runner")
+    device, phone = phone_authorization(state, sessions, base / 'tmp/mobile-resource', sid)
+    if (not stat.S_ISDIR(protected_metadata(CLAW_POLICY).st_mode)
+            or fields[6] != protected_file(CLAW_POLICY / 'product-sn', 64)
+            or fields[7] != device.encode('ascii')):
+        raise Denied('vw-claw-identity-mismatch')
+    key = protected_file(CLAW_POLICY / 'issuer.pem', 4096)
+    frame = struct.pack('<8sIII', b'SVCPRF01', len(key), len(signature), len(message))
+    try:
+        proof = subprocess.run([CLAW_PROOF, 'verify'], input=frame + key + signature + message,
+                               capture_output=True, timeout=5, env={'LANG': 'C'})
+    except subprocess.SubprocessError as error:
+        raise Denied('vw-claw-proof-unavailable') from error
+    if proof.returncode or proof.stdout != b'OK\n' or proof.stderr:
+        raise Denied('invalid-vw-claw-signature')
+    CLAW_SESSIONS.mkdir(mode=0o700, exist_ok=True)
+    if not stat.S_ISDIR(protected_metadata(CLAW_SESSIONS).st_mode):
+        raise Denied('v2-unsafe-local-path')
+    publish_claw_file(CLAW_SESSIONS / (sid + '.dat'), dat)
+    # Cancellation can race the proof subprocess. Avoid leaving a late DAT.
+    try:
+        if phone_authorization(state, sessions, base / 'tmp/mobile-resource', sid) != (device, phone):
+            raise Denied('stale-session')
+    except (Denied, OSError, ValueError):
+        discard_vw_dat(sid)
+        raise
+
+
+def bind_vw_entry(sid, contract):
+    """Pin the authenticated phone selection under the diagnostic start lock.
+    The Runner rechecks the signature against the actual encrypted resources."""
+    if not contract or contract['packageId'] != 'obdclaw.europe.vw':
+        return
+    entry = os.environ.get('OBDCLAW_V2_ENTRY')
+    version = os.environ.get('OBDCLAW_V2_SOURCE_VERSION')
+    if (entry not in ('Europe/DG_AUDI', 'Europe/DG_VW') or version != 'V15.60'
+            or contract['cipherPath'] != 'Europe/VW/V10.12/EN_DATA.emdb'
+            or not SESSION.fullmatch(sid)):
+        raise Denied('invalid-vw-entry')
+    directory = CLAW_SESSIONS
+    name = entry.split('/')[1]
+    try:
+        if not stat.S_ISDIR(protected_metadata(directory).st_mode):
+            raise Denied('v2-unsafe-local-path')
+        dat = protected_file(directory / (sid + '.dat'), 1105)
+        prefix = f'CLAWDAT1|{name}|obdclaw.europe.vw|{version}|V10.12|arm64-v8a|'
+        if not dat.startswith(prefix.encode('ascii')):
+            raise Denied('vw-entry-mismatch')
+        publish_claw_file(directory / (sid + '.entry'), name.encode('ascii'))
+    except FileNotFoundError as error:
+        raise Denied('vw-claw-dat-unavailable') from error
+
+
 def start_session(sid, expected, lock, channel_path, bundle, menu_only):
     contract = runtime_contract(bundle)
     target = vehicle_target(contract)
@@ -543,6 +636,7 @@ def start_session(sid, expected, lock, channel_path, bundle, menu_only):
         (lock / "owner").write_text(sid + "\n", encoding="ascii")
         if not authorized():
             raise Denied("stale-session")
+        bind_vw_entry(sid, contract)
         request = dict(expected, action="menu-verify-v2" if menu_only else "diagnostic-v2",
                        sessionId=sid, deviceId=device,
                        phoneFingerprint=fingerprint, vehicleSo=str(bundle / target),
@@ -581,6 +675,13 @@ def main(args):
         raise Denied("v2-control-unavailable")
     os.umask(0o077)
     action = args[0]
+    if action == 'discard-vw-dat' and len(args) == 2:
+        discard_vw_dat(args[1])
+        return 0
+    if args == ['stage-vw-dat']:
+        stage_vw_dat(sys.stdin.buffer.read(1106))
+        reply(ok=True, staged=True)
+        return 0
     channel = configuration("OBDCLAW_EMDB_V2_AUTHORITY_SOCKET", "/tmp/obdclaw-emdb-v2-authority/control.sock")
     bundle = Path(args[1]) if action in ("ready", "ready-full") and len(args) > 1 else configuration(
         "OBDCLAW_EMDB_V2_BUNDLE", "/tmp/obdclaw-emdb-v2-candidate")
@@ -616,4 +717,5 @@ if __name__ == "__main__":
         reply(ok=False, error=str(error))
     except (OSError, ValueError):
         reply(ok=False, error="v2-control-unavailable")
-    sys.exit(1 if sys.argv[1:2] in (["ready"], ["ready-full"], ['check-candidate']) else 0)
+    sys.exit(1 if sys.argv[1:2] in (["ready"], ["ready-full"], ['check-candidate'],
+                                    ['stage-vw-dat'], ['discard-vw-dat']) else 0)
