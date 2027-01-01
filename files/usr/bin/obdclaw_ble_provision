@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import secrets
 import stat
+import re
 import sys
 import time
 import base64
@@ -52,7 +53,9 @@ async def network(target=None, since=None):
         if not interface:
             return None
         link = (await command(['iw', 'dev', interface, 'link'])).decode('utf-8')
-        names = [line.strip()[6:] for line in link.splitlines() if line.strip().startswith('SSID: ')]
+        names = [re.sub(rb'\\x([0-9a-fA-F]{2})', lambda match: bytes([int(match[1], 16)]),
+                        line.lstrip()[6:].encode('utf-8')).decode('utf-8')
+                 for line in link.splitlines() if line.lstrip().startswith('SSID: ')]
         if not names or (target is not None and names[0] != target):
             return None
         return address
@@ -308,7 +311,7 @@ class Application:
             self.publish('PROVISIONING')
             # Only this helper mutates UCI. Key never appears in argv or errors.
             applying_since = time.monotonic()
-            await command([SETTER, '--begin', transaction, ssid], key.encode('ascii') + b'\n')
+            await command([SETTER, '--begin', transaction, ssid], key.encode('utf-8') + b'\n')
             key = None
             begun = True
             deadline = time.monotonic() + 90

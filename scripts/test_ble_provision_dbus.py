@@ -1,4 +1,5 @@
 import asyncio, argparse, hashlib, importlib.machinery, importlib.util, json, sys, tempfile, unittest
+from unittest.mock import patch
 from types import SimpleNamespace
 from pathlib import Path
 
@@ -10,8 +11,19 @@ root=Path(args.root).resolve()
 sys.path.insert(0,str(root/'files/usr/lib'))
 loader=importlib.machinery.SourceFileLoader('ble_daemon', str(root/'files/usr/bin/obdclaw_ble_provision'))
 spec=importlib.util.spec_from_loader(loader.name,loader);module=importlib.util.module_from_spec(spec);loader.exec_module(module)
+network_status = module.network
 
 class StateTests(unittest.IsolatedAsyncioTestCase):
+    async def test_network_matches_escaped_utf8_ssid_and_spaces(self):
+        async def command(args, data=None):
+            if args[0] == 'ubus':
+                return json.dumps({'up': True, 'ipv4-address': [{'address': '192.168.66.2'}],
+                                   'l3_device': 'wlan0'}).encode()
+            return b'Connected to 00:11:22:33:44:55\n\tSSID: \\x20\\xe6\\x89\\x8b\\xe6\\x9c\\xba\\x20\n'
+        with patch.object(module, 'command', command):
+            self.assertEqual(await network_status(' 手机 '), '192.168.66.2')
+            self.assertIsNone(await network_status('other'))
+
     def app(self):
         app = module.Application(None, '/org/bluez/hci0', {'deviceId': '11' * 16}, None)
         app.session = SimpleNamespace(authorized=lambda: None)

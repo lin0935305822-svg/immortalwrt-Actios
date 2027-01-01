@@ -89,9 +89,28 @@ class ProfileTests(unittest.TestCase):
 
     def test_reject_before_writing(self):
         for name, key in [('', 'password'), ('p' * 33, 'password'),
-                          ('\u4e2d\u6587', 'password'), ('phone', 'short'), ('phone', 'pass\nword')]:
+                          ('热点' * 6, 'password'), ('phone', 'short'), ('phone', 'pass\nword'),
+                          ('phone', '密' * 22), ('phone', 'x' * 64), ('phone', 'pass\x00word'),
+                          ('phone', 'pass\x85word')]:
             with self.assertRaises(ValueError):
                 sta.validate(name, key)
+
+    def test_unicode_spaces_and_raw_psk(self):
+        for name, key in [('手机热点', '我的密码123'), (" Phone's \\ Wi-Fi ", " 'pass\\word$`! "),
+                          ('热点' * 5 + '12', 'a' * 63), ('phone', 'ab09' * 16)]:
+            sta.validate(name, key)
+            calls = []
+            def command(args, data=None):
+                calls.append((args, data))
+                return b'prior\n'
+            with tempfile.TemporaryDirectory() as directory:
+                with sta.Profiles(directory, command) as profiles:
+                    profiles.begin('a' * 32, name, key)
+                    profiles.commit('a' * 32)
+            batch = next(data for args, data in calls if args == ['uci', 'batch'])
+            self.assertIn(('set wireless.sta.ssid=' + sta.quote(name)).encode(), batch)
+            self.assertIn(('set wireless.sta.key=' + sta.quote(key)).encode(), batch)
+            self.assertTrue(all(key not in str(args) for args, _ in calls))
 
 
 @unittest.skipUnless(HAS_CRYPTO, 'cryptography unavailable on source-only runner')

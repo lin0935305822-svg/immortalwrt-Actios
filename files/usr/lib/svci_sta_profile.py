@@ -20,11 +20,12 @@ def run(args, data=None):
 
 
 def validate(ssid, key):
-    if not isinstance(ssid, str) or not 1 <= len(ssid) <= 32:
+    if not isinstance(ssid, str) or not 1 <= len(ssid.encode('utf-8')) <= 32:
         raise ValueError('invalid-ssid')
-    if not isinstance(key, str) or not 8 <= len(key) <= 63:
+    if (not isinstance(key, str) or not (8 <= len(key.encode('utf-8')) <= 63
+            or re.fullmatch('[0-9a-fA-F]{64}', key))):
         raise ValueError('invalid-key')
-    if any(ord(c) < 32 or ord(c) > 126 for c in ssid + key):
+    if any(ord(c) < 32 or 127 <= ord(c) <= 159 for c in ssid + key):
         raise ValueError('unsupported-characters')
 
 
@@ -146,11 +147,11 @@ def main(args):
         elif len(args) == 2 and args[0] == '--rollback':
             profiles.rollback(args[1])
         elif len(args) == 3 and args[0] == '--begin':
-            key = sys.stdin.buffer.read(65).decode('ascii').removesuffix('\n')
+            key = sys.stdin.buffer.read(66).decode('utf-8').removesuffix('\n')
             profiles.begin(args[1], args[2], key)
         elif len(args) == 1:
             # Preserve the local tool's original immediate-apply entry point.
-            key = sys.stdin.buffer.read(65).decode('ascii').removesuffix('\n')
+            key = sys.stdin.buffer.read(66).decode('utf-8').removesuffix('\n')
             transaction = os.urandom(16).hex()
             profiles.begin(transaction, args[0], key)
             profiles.commit(transaction)
