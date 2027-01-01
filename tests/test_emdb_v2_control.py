@@ -10,6 +10,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "files/usr/libexec"))
 import obdclaw_emdb_v2_control as controller
@@ -115,6 +116,33 @@ class ControlTest(unittest.TestCase):
                     "OBDCLAW_CONTROL_STATE_DIR": str(self.state),
                     "OBDCLAW_DIAGNOSTIC_BASE": str(self.base),
                     "OBDCLAW_RUNNER_SESSION_DIR": str(self.sessions)}
+
+    def test_audi_start_requests_matching_dat_before_authority_and_releases_lock_on_rejection(self):
+        contract = dict(packageId='obdclaw.europe.vw', resourceId='vehicle.europe.vw.mdb.en_data',
+                        cipherPath='Europe/VW/V10.12/EN_DATA.emdb')
+        expected = dict(contract, issueSerial=7, cipherSize=1000, cipherSha256=SHA)
+        (self.root / 'issuer.pem').write_text('fixture')
+        (self.root / 'product-sn').write_text('TEST-SN')
+        self.env.update(OBDCLAW_V2_ENTRY='Europe/DG_AUDI', OBDCLAW_V2_SOURCE_VERSION='V15.60',
+                        OBDCLAW_PLATFORM_SUPERVISOR='/fixture')
+        with patch.dict(os.environ, self.env), patch.multiple(
+                controller, CLAW_POLICY=self.root, CLAW_SESSIONS=self.sessions,
+                CLAW_ISSUER_SOCKET=str(self.socket_path)), patch.object(
+                controller, 'runtime_contract', return_value=contract), patch.object(
+                controller, 'verify_bundle', return_value=('5' * 64, '6' * 64)):
+            for menu, suffix in [(True, '.menu.v1'), (False, '.full.v1')]:
+                thread = self.serve(b'invalid-dat')
+                with self.assertRaisesRegex(controller.Denied, 'vw-claw-response-mismatch'):
+                    controller.start_session(SID, expected, self.lock, self.socket_path, self.bundle, menu)
+                thread.join(3)
+                self.assertIsNone(self.authority_error)
+                self.assertEqual(self.authority_request, dict(expected, deviceId=DEVICE,
+                    phoneFingerprint=PHONE, bundleManifestSha256='5' * 64, vehicleSoSha256='6' * 64,
+                    sessionId=SID, entry='Europe/DG_AUDI', sourceVersion='V15.60',
+                    scope=contract['packageId'] + suffix))
+                self.assertFalse(self.lock.exists())
+                self.assertFalse((self.sessions / (SID + '.dat')).exists())
+                self.assertFalse((self.sessions / (SID + '.entry')).exists())
 
     def call(self, *args):
         args = args or ("menu-verify-v2", SID, *FIELDS, str(self.lock))

@@ -578,7 +578,81 @@ def stage_vw_dat(dat):
         raise
 
 
-def bind_vw_entry(sid, contract):
+CLAW_ISSUER_SOCKET = b'\0obdclaw-vw-issuer-v1'
+
+
+def require_root_issuer_peer(channel):
+    credentials = channel.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize('3i'))
+    if struct.unpack('3i', credentials)[1] != 0:
+        raise Denied('vw-claw-untrusted-peer')
+
+
+def serve_vw_issuer(source, output):
+    """Bridge one authenticated START to the issuer over root SSH stdio."""
+    with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as listener:
+        listener.bind(CLAW_ISSUER_SOCKET)
+        listener.listen(1)
+        listener.settimeout(60)
+        output.write(b'{"ready":true}\n')
+        output.flush()
+        channel, _ = listener.accept()
+    with channel:
+        require_root_issuer_peer(channel)
+        channel.settimeout(20)
+        request = channel.recv(4097)
+        if not request or len(request) > 4096 or b'\n' in request:
+            raise Denied('invalid-vw-claw-request')
+        output.write(request + b'\n')
+        output.flush()
+        deadline = time.monotonic() + 15
+        dat = bytearray()
+        while len(dat) <= 1105:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or source not in select.select([source, channel], [], [], remaining)[0]:
+                raise Denied('vw-claw-issuer-timeout')
+            chunk = os.read(source.fileno(), 1106 - len(dat))
+            if not chunk:
+                break
+            dat.extend(chunk)
+        if not dat or len(dat) > 1105 or channel.send(dat) != len(dat) or channel.recv(3) != b'OK':
+            raise Denied('vw-claw-delivery-rejected')
+        output.write(b'{"ok":true,"staged":true}\n')
+        output.flush()
+
+
+def request_vw_dat(sid, entry, version, request):
+    if not stat.S_ISDIR(protected_metadata(CLAW_POLICY).st_mode):
+        raise Denied('vw-claw-identity-mismatch')
+    protected_file(CLAW_POLICY / 'product-sn', 64)
+    protected_file(CLAW_POLICY / 'issuer.pem', 4096)
+    with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as channel:
+        channel.settimeout(15)
+        try:
+            channel.connect(CLAW_ISSUER_SOCKET)
+        except ConnectionRefusedError as error:
+            raise Denied('vw-claw-dat-unavailable') from error
+        require_root_issuer_peer(channel)
+        body = json.dumps(dict(request, entry=entry, sourceVersion=version, sessionId=sid),
+                          separators=(',', ':')).encode('ascii')
+        if channel.send(body) != len(body):
+            raise Denied('vw-claw-request-failed')
+        dat = channel.recv(1106)
+        fields = dat.partition(b'\n')[0].split(b'|')
+        if (len(fields) != 19 or fields[1] != entry.split('/')[1].encode('ascii')
+                or fields[8] != sid.encode('ascii') or fields[16] != request['scope'].encode('ascii')
+                or fields[9:12] != [request['resourceId'].encode('ascii'), str(request['issueSerial']).encode(),
+                                    request['cipherSha256'].encode('ascii')]
+                or fields[15] != request['vehicleSoSha256'].encode('ascii')):
+            raise Denied('vw-claw-response-mismatch')
+        stage_vw_dat(dat)
+        # Once staged, the same phone may retry even if SSH lost the receipt.
+        try:
+            channel.send(b'OK')
+        except BrokenPipeError:
+            pass
+
+
+def bind_vw_entry(sid, contract, request=None):
     """Pin the authenticated phone selection under the diagnostic start lock.
     The Runner rechecks the signature against the actual encrypted resources."""
     if not contract or contract['packageId'] != 'obdclaw.europe.vw':
@@ -592,6 +666,8 @@ def bind_vw_entry(sid, contract):
     directory = CLAW_SESSIONS
     name = entry.split('/')[1]
     try:
+        if request is not None and not (directory / (sid + '.dat')).exists():
+            request_vw_dat(sid, entry, version, request)
         if not stat.S_ISDIR(protected_metadata(directory).st_mode):
             raise Denied('v2-unsafe-local-path')
         dat = protected_file(directory / (sid + '.dat'), 1105)
@@ -636,7 +712,12 @@ def start_session(sid, expected, lock, channel_path, bundle, menu_only):
         (lock / "owner").write_text(sid + "\n", encoding="ascii")
         if not authorized():
             raise Denied("stale-session")
-        bind_vw_entry(sid, contract)
+        if contract and contract['packageId'] == 'obdclaw.europe.vw':
+            scope = contract['packageId'] + ('.menu.v1' if menu_only else '.full.v1')
+            bind_vw_entry(sid, contract, dict(expected, deviceId=device, phoneFingerprint=fingerprint,
+                          bundleManifestSha256=manifest_sha, vehicleSoSha256=so_sha, scope=scope))
+            if not authorized():
+                raise Denied('stale-session')
         request = dict(expected, action="menu-verify-v2" if menu_only else "diagnostic-v2",
                        sessionId=sid, deviceId=device,
                        phoneFingerprint=fingerprint, vehicleSo=str(bundle / target),
@@ -675,6 +756,9 @@ def main(args):
         raise Denied("v2-control-unavailable")
     os.umask(0o077)
     action = args[0]
+    if args == ['serve-vw-issuer']:
+        serve_vw_issuer(sys.stdin.buffer, sys.stdout.buffer)
+        return 0
     if action == 'discard-vw-dat' and len(args) == 2:
         discard_vw_dat(args[1])
         return 0
@@ -718,4 +802,4 @@ if __name__ == "__main__":
     except (OSError, ValueError):
         reply(ok=False, error="v2-control-unavailable")
     sys.exit(1 if sys.argv[1:2] in (["ready"], ["ready-full"], ['check-candidate'],
-                                    ['stage-vw-dat'], ['discard-vw-dat']) else 0)
+                                    ['stage-vw-dat'], ['discard-vw-dat'], ['serve-vw-issuer']) else 0)
