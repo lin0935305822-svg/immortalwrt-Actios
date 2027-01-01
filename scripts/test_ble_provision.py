@@ -164,6 +164,76 @@ class ProtocolTests(unittest.TestCase):
             'cea7403d4d606b6e074ec5d3baf39d18d0d1c8a799996bf0265b98b5d48ab919')
 
 
+class BoundPhoneTests(unittest.TestCase):
+    def setUp(self):
+        from Cryptodome.PublicKey import ECC
+        self.phone = ECC.generate(curve='P-256')
+        self.device = ECC.generate(curve='P-256')
+        self.fingerprint = hashlib.sha256(self.phone.public_key().export_key(format='DER')).hexdigest()
+        self.approved = {self.fingerprint: self.phone.public_key().export_key(format='PEM')}
+        self.identity = {'v': 2, 'deviceId': '11' * 16, 'certificateSha256': '22' * 32}
+
+    def session(self):
+        from Cryptodome.Hash import SHA256
+        from Cryptodome.Signature import DSS
+        private = X25519PrivateKey.generate()
+        public = private.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+        nonce = bytes(range(16))
+        hello = protocol.packed({'v': 2, 'pub': protocol.b64(public), 'nonce': protocol.b64(nonce),
+                                 'phoneFingerprint': self.fingerprint})
+        session = protocol.BoundSession(self.identity, self.device, hello, self.approved.__getitem__)
+        response = json.loads(session.response)
+        server = protocol.unb64(response['pub'], 32)
+        transcript = (protocol.BOUND_CONTEXT + bytes.fromhex(self.identity['deviceId']) +
+                      bytes.fromhex(self.identity['certificateSha256']) + bytes.fromhex(self.fingerprint) +
+                      public + nonce + server + protocol.unb64(response['nonce'], 16))
+        DSS.new(self.device.public_key(), 'fips-186-3', encoding='der').verify(
+            SHA256.new(b'server' + transcript), base64.b64decode(response['proof']))
+        aad = hashlib.sha256(transcript).digest()
+        keys = HKDF(hashes.SHA256(), 64, aad, protocol.BOUND_CONTEXT).derive(
+            private.exchange(X25519PublicKey.from_public_bytes(server)))
+        proof = DSS.new(self.phone, 'fips-186-3', encoding='der').sign(
+            SHA256.new(protocol.BOUND_CONTEXT + b'-client|' + aad.hex().encode()))
+        return session, keys, aad, protocol.b64(proof)
+
+    def frame(self, keys, aad, sequence, **fields):
+        counter = struct.pack('!Q', sequence)
+        return counter + AESGCM(keys[:32]).encrypt(b'CLNT' + counter, protocol.packed(fields), aad + b'C')
+
+    def test_bound_phone_apply_and_confirm_without_setup_code(self):
+        session, keys, aad, proof = self.session()
+        frame = self.frame(keys, aad, 0, v=1, action='apply', phoneSignature=proof,
+                           ssid='phone', psk='fixture-password')
+        self.assertNotIn(b'fixture-password', frame)
+        self.assertEqual(session.open(frame)['action'], 'apply')
+        session.authorized()
+        with self.assertRaises(ValueError):
+            session.open(frame)
+        self.assertEqual(session.open(self.frame(keys, aad, 1, v=1, action='confirm'))['action'], 'confirm')
+
+    def test_missing_signature_and_revoked_phone_are_rejected(self):
+        session, keys, aad, proof = self.session()
+        with self.assertRaises(ValueError):
+            session.open(self.frame(keys, aad, 0, v=1, action='apply'))
+        session, keys, aad, proof = self.session()
+        session.open(self.frame(keys, aad, 0, v=1, action='apply', phoneSignature=proof))
+        self.approved.clear()
+        with self.assertRaises(KeyError):
+            session.authorized()
+        with self.assertRaises(KeyError):
+            session.open(self.frame(keys, aad, 1, v=1, action='confirm'))
+        with self.assertRaises(KeyError):
+            self.session()
+
+    def test_other_session_proof_and_legacy_handshake_are_rejected(self):
+        _, _, _, proof = self.session()
+        session, keys, aad, _ = self.session()
+        with self.assertRaises(ValueError):
+            session.open(self.frame(keys, aad, 0, v=1, action='apply', phoneSignature=proof))
+        with self.assertRaises(ValueError):
+            protocol.BoundSession(self.identity, self.device, protocol.packed({'v': 1}), self.approved.__getitem__)
+
+
 class SourceTests(unittest.TestCase):
     def test_single_writer_and_no_service_stops(self):
         source = (root / 'files/usr/bin/obdclaw_ble_provision').read_text()

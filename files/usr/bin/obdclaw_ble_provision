@@ -6,13 +6,16 @@ import json
 import os
 from pathlib import Path
 import secrets
+import stat
 import sys
 import time
+import base64
+from Cryptodome.PublicKey import ECC
 sys.path.insert(0, '/usr/lib')
 from dbus_fast import BusType, DBusError, Message, MessageType, PropertyAccess, Variant
 from dbus_fast.aio import MessageBus
 from dbus_fast.service import ServiceInterface, dbus_property, method
-from svci_ble_protocol import SERVICE, IDENTITY, EXCHANGE, CONTROL, STATUS, Session, Reassembly, RateLimit, packed, certificate_sha256
+from svci_ble_protocol import SERVICE, IDENTITY, EXCHANGE, CONTROL, STATUS, CERTIFICATE, BoundSession, Reassembly, RateLimit, packed, certificate_sha256
 
 ROOT = '/com/svci/provision'
 GATT = 'org.bluez.GattCharacteristic1'
@@ -58,34 +61,32 @@ async def network(target=None, since=None):
 
 
 def load_identity():
-    state = Path('/overlay/obdclaw/ble-provision')
-    state.mkdir(mode=0o700, parents=True, exist_ok=True)
-    os.chmod(state, 0o700)
-    secret = state / 'setup-code'
-    if not secret.exists():
-        temporary = state / 'setup-code.new'
-        fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, 'w') as output:
-            output.write(secrets.token_hex(16) + '\n')
-            output.flush()
-            os.fsync(output.fileno())
-        os.replace(temporary, secret)
-        fd = os.open(state, os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            os.fsync(fd)
-        finally:
-            os.close(fd)
-    code = secret.read_text().strip()
-    if len(bytes.fromhex(code)) != 16:
-        raise ValueError('setup-code-invalid')
+    certificate = Path('/etc/uhttpd.crt').read_bytes()
+    key = ECC.import_key(Path('/etc/uhttpd.key').read_bytes())
+    if key.public_key() != ECC.import_key(certificate).public_key():
+        raise ValueError('device-key-mismatch')
     identity = {
-        'v': 1,
+        'v': 2,
         'deviceId': Path('/overlay/obdclaw/local-control/device_id').read_text().strip(),
-        'certificateSha256': certificate_sha256(Path('/etc/uhttpd.crt').read_bytes())
+        'certificateSha256': certificate_sha256(certificate)
     }
     if len(bytes.fromhex(identity['deviceId'])) != 16:
         raise ValueError('device-identity-invalid')
-    return identity, code
+    return identity, key
+
+
+def load_phone(fingerprint):
+    # BoundSession validates this fingerprint before using it as a filename.
+    path = Path('/overlay/obdclaw/local-control/phones') / (fingerprint + '.pem')
+    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    try:
+        metadata = os.fstat(descriptor)
+        if (not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != 0
+                or metadata.st_mode & 0o022 or metadata.st_size > 4096):
+            raise ValueError('unsafe-phone-key')
+        return os.read(descriptor, 4096)
+    finally:
+        os.close(descriptor)
 
 
 class Service(ServiceInterface):
@@ -145,11 +146,14 @@ class Characteristic(ServiceInterface):
             raise DBusError('org.bluez.Error.NotPermitted', 'write-only')
         peer = options.get('device', Variant('o', '/')).value
         offset = options.get('offset', Variant('q', 0)).value
-        if self.uuid != IDENTITY:
+        if self.uuid not in (IDENTITY, CERTIFICATE):
             self.app.check_peer(peer)
         if offset == 0:
             if self.uuid == IDENTITY:
                 self.cache = packed(self.app.identity)
+            elif self.uuid == CERTIFICATE:
+                pem = Path('/etc/uhttpd.crt').read_bytes()
+                self.cache = base64.b64decode(b''.join(pem.splitlines()[1:-1]), validate=True)
             elif self.uuid == EXCHANGE:
                 self.cache = self.app.session.response
             else:
@@ -218,8 +222,8 @@ class Advertisement(ServiceInterface):
 
 
 class Application:
-    def __init__(self, bus, adapter, identity, code):
-        self.bus, self.adapter, self.identity, self.code = bus, adapter, identity, code
+    def __init__(self, bus, adapter, identity, signing_key):
+        self.bus, self.adapter, self.identity, self.signing_key = bus, adapter, identity, signing_key
         self.limiter = RateLimit()
         self.session = None
         self.peer = None
@@ -236,6 +240,7 @@ class Application:
             (EXCHANGE, ['read', 'write']), (CONTROL, ['write']), (STATUS, ['read', 'notify'])]):
             self.nodes.append(Characteristic(self, index, uuid, flags))
         self.status_char = self.nodes[-1]
+        self.nodes.append(Characteristic(self, 4, CERTIFICATE, ['read']))
 
     def check_peer(self, peer):
         if not self.session or self.peer != peer or time.monotonic() > self.session.deadline:
@@ -267,7 +272,7 @@ class Application:
             return
         self.fragments.pop(key, None)
         if uuid == EXCHANGE:
-            self.session = Session(self.identity, self.code, frame)
+            self.session = BoundSession(self.identity, self.signing_key, frame, load_phone)
             self.peer = peer
             self.publish('WAITING')
             return
@@ -299,6 +304,7 @@ class Application:
         begun = False
         committed = False
         try:
+            self.session.authorized()
             self.publish('PROVISIONING')
             # Only this helper mutates UCI. Key never appears in argv or errors.
             applying_since = time.monotonic()
@@ -311,6 +317,7 @@ class Application:
                 if address:
                     self.publish('VERIFYING', ip=address, transaction=transaction)
                     await asyncio.wait_for(self.confirmation.wait(), 45)
+                    self.session.authorized()
                     await command([SETTER, '--commit', transaction])
                     committed = True
                     self.publish('CONNECTED', ip=address)
@@ -384,7 +391,7 @@ class Application:
 async def main():
     os.umask(0o077)
     await command([SETTER, '--recover'])
-    identity, code = load_identity()
+    identity, signing_key = load_identity()
     bus = await MessageBus(bus_type=BusType.SYSTEM).connect()
     reply = await bus.call(Message(destination='org.bluez', path='/',
         interface='org.freedesktop.DBus.ObjectManager', member='GetManagedObjects'))
@@ -396,7 +403,7 @@ async def main():
     if not adapters:
         raise RuntimeError('gatt-or-advertising-unavailable')
     try:
-        await Application(bus, adapters[0], identity, code).run()
+        await Application(bus, adapters[0], identity, signing_key).run()
     finally:
         bus.disconnect()
 
