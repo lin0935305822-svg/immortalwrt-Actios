@@ -33,4 +33,15 @@ for failure in malformed crlf; do
 done
 rm -f "$syntax_fixture"
 
+for module in obdclaw_emdb_v2_control.py svci_claw_device.py; do
+    path="files/usr/libexec/$module"
+    printf '\n# stale module\n' >> "$temp/openwrt/$path"
+    if /bin/sh "$gate" --control-root "$control_root" --rootfs-root "$temp/openwrt" > "$temp/module-result" 2>&1; then
+        echo "Source gate accepted a stale $module" >&2
+        exit 1
+    fi
+    grep -Fq "staged controller module mismatch: $module" "$temp/module-result"
+    cp "$control_root/$path" "$temp/openwrt/$path"
+done
+
 echo 'SVCI UFI003 staged source release gate passed.'

@@ -30,6 +30,109 @@ def startup_packet(vehicle):
 
 @unittest.skipUnless(os.geteuid() == 0, "root peer credentials required")
 class ControlTest(unittest.TestCase):
+    def test_online_listener_recovers_after_exit_and_preserves_live_owner(self):
+        import fcntl
+        import io
+
+        path = self.sessions / 'online.sock'
+        with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as stale:
+            stale.bind(str(path))
+        inode = path.stat().st_ino
+        with patch.object(controller, 'CLAW_SESSIONS', self.sessions), open(os.devnull, 'rb') as source:
+            lock = os.open(self.sessions, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                with self.assertRaises(BlockingIOError):
+                    controller.accept_claw_runner(source, io.BytesIO())
+                self.assertEqual(path.stat().st_ino, inode)
+            finally:
+                os.close(lock)
+            output = io.BytesIO()
+            with self.assertRaisesRegex(controller.Denied, 'claw-runner-unavailable'):
+                controller.accept_claw_runner(source, output)
+            self.assertEqual(json.loads(output.getvalue()), {'ready': True})
+            self.assertFalse(path.exists())
+            path.write_bytes(b'keep')
+            with self.assertRaisesRegex(controller.Denied, 'v2-unsafe-local-path'):
+                controller.accept_claw_runner(source, io.BytesIO())
+            self.assertEqual(path.read_bytes(), b'keep')
+
+    def test_device_route_pins_direct_entries_and_cleans_up(self):
+        route = self.sessions / (SID + '.route')
+        with patch.object(controller, 'CLAW_SESSIONS', self.sessions), patch.dict(os.environ, clear=True):
+            for package, entry, version in [('obdclaw.obd', 'OBD/DG_OBD', 'V21.94'),
+                                            ('obdclaw.america.usaford', 'America/DG_USAFORD', 'V16.65')]:
+                controller.bind_device_route(SID, package)
+                with patch.dict(os.environ, OBDCLAW_V2_ENTRY=entry, OBDCLAW_V2_SOURCE_VERSION=version):
+                    controller.bind_device_route(SID, package)
+                with patch.dict(os.environ, OBDCLAW_V2_ENTRY='Europe/DG_VW'):
+                    with self.assertRaisesRegex(controller.Denied, 'claw-route-mismatch'):
+                        controller.bind_device_route(SID, package)
+                with patch.dict(os.environ, OBDCLAW_V2_SOURCE_VERSION='V10.12'):
+                    with self.assertRaisesRegex(controller.Denied, 'claw-route-mismatch'):
+                        controller.bind_device_route(SID, package)
+                self.assertEqual(route.read_text(), entry + '|' + version)
+                self.assertEqual(route.stat().st_nlink, 1)
+                controller.discard_vw_dat(SID)
+                controller.discard_vw_dat(SID)
+                self.assertFalse(route.exists())
+            with self.assertRaisesRegex(controller.Denied, 'invalid-vw-entry'):
+                controller.bind_device_route(SID, 'obdclaw.europe.vw')
+            with patch.dict(os.environ, OBDCLAW_V2_ENTRY='Europe/DG_AUDI', OBDCLAW_V2_SOURCE_VERSION='V15.60'):
+                controller.bind_device_route(SID, 'obdclaw.europe.vw')
+            with self.assertRaisesRegex(controller.Denied, 'vw-entry-mismatch'):
+                controller.bind_device_route(SID, 'obdclaw.obd')
+            self.assertEqual(route.read_text(), 'Europe/DG_AUDI|V15.60')
+
+    def test_vw_session_pins_original_entry_and_source_version(self):
+        contract = dict(packageId='obdclaw.europe.vw', cipherPath='Europe/VW/V10.12/EN_DATA.emdb')
+        entry = self.sessions / (SID + '.entry')
+        dat = self.sessions / (SID + '.dat')
+        with patch.object(controller, 'CLAW_SESSIONS', self.sessions), patch.dict(
+                os.environ, OBDCLAW_V2_ENTRY='Europe/DG_AUDI', OBDCLAW_V2_SOURCE_VERSION='V15.60'):
+            controller.bind_vw_entry(SID, None)
+            with self.assertRaisesRegex(controller.Denied, 'vw-claw-dat-unavailable'):
+                controller.bind_vw_entry(SID, contract)
+            dat.write_bytes(b'CLAWDAT1|DG_AUDI|obdclaw.europe.vw|V15.60|V10.12|arm64-v8a|fixture')
+            with patch.dict(os.environ, OBDCLAW_V2_SOURCE_VERSION='V10.12'):
+                with self.assertRaisesRegex(controller.Denied, 'invalid-vw-entry'):
+                    controller.bind_vw_entry(SID, contract)
+            with patch.dict(os.environ, OBDCLAW_V2_ENTRY='Europe/DG_VW'):
+                with self.assertRaisesRegex(controller.Denied, 'vw-entry-mismatch'):
+                    controller.bind_vw_entry(SID, contract)
+            self.assertFalse(entry.exists())
+            controller.bind_vw_entry(SID, contract)
+            controller.bind_vw_entry(SID, contract)
+            self.assertEqual(entry.stat().st_nlink, 1)
+            dat.write_bytes(dat.read_bytes().replace(b'DG_AUDI', b'DG_VW'))
+            with patch.dict(os.environ, OBDCLAW_V2_ENTRY='Europe/DG_VW'):
+                with self.assertRaisesRegex(controller.Denied, 'vw-entry-mismatch'):
+                    controller.bind_vw_entry(SID, contract)
+            self.assertEqual(entry.read_bytes(), b'DG_AUDI')
+            with self.assertRaisesRegex(controller.Denied, 'invalid-session'):
+                controller.discard_vw_dat('../' + SID)
+            controller.discard_vw_dat(SID)
+            controller.discard_vw_dat(SID)
+            self.assertFalse(entry.exists() or dat.exists())
+            self.assertTrue((self.sessions / SID).exists())
+
+    def test_vw_and_audi_require_distinct_routes_per_session(self):
+        with patch.object(controller, 'CLAW_SESSIONS', self.sessions):
+            for entry, other in [('Europe/DG_VW', 'Europe/DG_AUDI'), ('Europe/DG_AUDI', 'Europe/DG_VW')]:
+                with patch.dict(os.environ, OBDCLAW_V2_ENTRY=entry, OBDCLAW_V2_SOURCE_VERSION='V15.60'):
+                    controller.bind_device_route(SID, 'obdclaw.europe.vw')
+                    controller.bind_device_route(SID, 'obdclaw.europe.vw')
+                    os.environ['OBDCLAW_V2_ENTRY'] = other
+                    with self.assertRaisesRegex(controller.Denied, 'vw-entry-mismatch'):
+                        controller.bind_device_route(SID, 'obdclaw.europe.vw')
+                    os.environ['OBDCLAW_V2_SOURCE_VERSION'] = 'V16.80'
+                    with self.assertRaisesRegex(controller.Denied, 'invalid-vw-entry'):
+                        controller.bind_device_route(SID, 'obdclaw.europe.vw')
+                route = self.sessions / (SID + '.route')
+                self.assertEqual(route.read_text(), entry + '|V15.60')
+                controller.discard_vw_dat(SID)
+                self.assertFalse(route.exists())
+
     def setUp(self):
         temporary = tempfile.TemporaryDirectory(dir="/tmp")
         self.addCleanup(temporary.cleanup)

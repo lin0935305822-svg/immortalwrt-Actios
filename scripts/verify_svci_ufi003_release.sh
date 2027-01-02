@@ -112,7 +112,15 @@ require_exec files/usr/bin/obdclaw_ble_provision
 require_exec files/usr/bin/obdclaw-ble-label
 require_exec files/usr/bin/obdclaw-ble-capability
 require_exec files/etc/init.d/obdclaw_ble_provision
-require_file files/usr/libexec/obdclaw_emdb_v2_control.py
+for module in obdclaw_emdb_v2_control.py svci_claw_device.py; do
+    path="files/usr/libexec/$module"
+    require_file "$path"
+    cmp -s "$control_root/$path" "$path" || {
+        echo "staged controller module mismatch: $module" >&2
+        exit 1
+    }
+    python3 -B -c 'import pathlib, sys; p = pathlib.Path(sys.argv[1]); compile(p.read_bytes(), str(p), "exec")' "$path"
+done
 require_exec files/usr/libexec/obdclaw-emdb-v2-control
 require_file files/usr/lib/svci_sta_profile.py
 require_file files/usr/lib/svci_ble_protocol.py

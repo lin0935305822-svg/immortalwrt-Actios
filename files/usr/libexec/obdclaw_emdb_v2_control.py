@@ -1,6 +1,7 @@
 #!/usr/bin/python3
 """Authorize and supervise the OBD v2 development menu Runner on 410."""
 
+import base64
 import hashlib
 import json
 import os
@@ -20,7 +21,6 @@ TARGET = Path("OBD/OBD/V10.12/libscan.so")
 FULL_ACTION_SCOPE = "obdclaw.obd.full.v1"
 MENU_ACTION_SCOPE = "obdclaw.obd.menu.v1"
 REQUIRED_FILES = {TARGET}
-FORBIDDEN_FILES = {Path("OBD/OBD/V10.12/license.dat")}
 ENCRYPTED_TARGET = TARGET.with_suffix('.so.emdb')
 LIBRARY_METADATA = Path('so-resource.json')
 RUNTIME_LOG_DIR = TARGET.parent / 'Logging'
@@ -250,7 +250,7 @@ def verify_bundle(bundle, selected):
         if (path.is_absolute() or ".." in path.parts or path in expected
                 or path == Path("checksums.sha256")):
             raise Denied("v2-invalid-candidate-manifest")
-        if path in FORBIDDEN_FILES:
+        if path.name.lower() == "license.dat":
             raise Denied("v2-native-license-present")
         expected[path] = digest
     encrypted = ENCRYPTED_TARGET in expected or LIBRARY_METADATA in expected
@@ -534,7 +534,7 @@ def discard_vw_dat(sid):
             raise Denied('v2-unsafe-local-path')
     except FileNotFoundError:
         return
-    for suffix in ('.entry', '.dat'):
+    for suffix in ('.entry', '.dat', '.route'):
         (CLAW_SESSIONS / (sid + suffix)).unlink(missing_ok=True)
 
 
@@ -585,6 +585,99 @@ def require_root_issuer_peer(channel):
     credentials = channel.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize('3i'))
     if struct.unpack('3i', credentials)[1] != 0:
         raise Denied('vw-claw-untrusted-peer')
+
+
+def accept_claw_runner(source, output):
+    import fcntl
+
+    CLAW_SESSIONS.mkdir(mode=0o700, exist_ok=True)
+    if not stat.S_ISDIR(protected_metadata(CLAW_SESSIONS).st_mode):
+        raise Denied('v2-unsafe-local-path')
+    path = CLAW_SESSIONS / 'online.sock'
+    # A killed listener can leave a pathname behind. Only its successor may
+    # reclaim it, while holding the same directory lock through accept().
+    lock = os.open(CLAW_SESSIONS, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if os.path.lexists(path):
+            if not stat.S_ISSOCK(protected_metadata(path).st_mode):
+                raise Denied('v2-unsafe-local-path')
+            path.unlink()
+        with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as listener:
+            listener.bind(str(path))
+            try:
+                listener.listen(1)
+                output.write(b'{"ready":true}\n')
+                output.flush()
+                ready = select.select([source, listener], [], [], 60)[0]
+                if source in ready or listener not in ready:
+                    raise Denied('claw-runner-unavailable')
+                return listener.accept()[0]
+            finally:
+                path.unlink(missing_ok=True)
+    finally:
+        os.close(lock)
+
+
+def serve_claw_heads(source, output):
+    """One authenticated issuer stream, held open until revocation or Runner exit."""
+    with accept_claw_runner(source, output) as channel:
+        require_root_issuer_peer(channel)
+        channel.settimeout(10)
+        request = channel.recv(1025)
+        if not request or len(request) > 1024 or b'\n' in request:
+            raise Denied('invalid-claw-request')
+        output.write(request + b'\n')
+        output.flush()
+        # Frame on the raw descriptor. A pipe may merge the first heartbeat
+        # with the response or split either across multiple reads.
+        pending = b''
+        confirmed = False
+        deadline = time.monotonic() + 10
+        while True:
+            ready = select.select([source, channel], [], [], max(0, deadline - time.monotonic()))[0]
+            if channel in ready:
+                return
+            if source not in ready:
+                raise Denied('claw-issuer-timeout')
+            data = os.read(source.fileno(), 2048)
+            if not data:
+                return
+            pending += data
+            while b'\n' in pending:
+                line, pending = pending.split(b'\n', 1)
+                if confirmed:
+                    if line != b'live':
+                        return
+                else:
+                    frame = base64.b64decode(line, validate=True)
+                    if not frame or len(frame) > 1105 or channel.send(frame) != len(frame):
+                        raise Denied('invalid-claw-heads')
+                    confirmed = True
+                deadline = time.monotonic() + 10
+            if len(pending) > 1536:
+                raise Denied('invalid-claw-frame')
+
+
+def bind_device_route(sid, package):
+    # Only direct, unambiguous routes can omit an explicit logical selection.
+    if package == 'obdclaw.europe.vw':
+        entry = os.environ.get('OBDCLAW_V2_ENTRY')
+        version = os.environ.get('OBDCLAW_V2_SOURCE_VERSION')
+        if entry not in ('Europe/DG_AUDI', 'Europe/DG_VW') or version != 'V15.60':
+            raise Denied('invalid-vw-entry')
+    else:
+        direct = {'obdclaw.obd': ('OBD/DG_OBD', 'V21.94'),
+                  'obdclaw.america.usaford': ('America/DG_USAFORD', 'V16.65')}
+        if package not in direct:
+            raise Denied('unsupported-claw-route')
+        entry, version = direct[package]
+        if (os.getenv('OBDCLAW_V2_ENTRY', entry) != entry or
+                os.getenv('OBDCLAW_V2_SOURCE_VERSION', version) != version):
+            raise Denied('claw-route-mismatch')
+    if not SESSION.fullmatch(sid) or not stat.S_ISDIR(protected_metadata(CLAW_SESSIONS).st_mode):
+        raise Denied('invalid-claw-session')
+    publish_claw_file(CLAW_SESSIONS / (sid + '.route'), (entry + '|' + version).encode('ascii'))
 
 
 def serve_vw_issuer(source, output):
@@ -712,7 +805,11 @@ def start_session(sid, expected, lock, channel_path, bundle, menu_only):
         (lock / "owner").write_text(sid + "\n", encoding="ascii")
         if not authorized():
             raise Denied("stale-session")
-        if contract and contract['packageId'] == 'obdclaw.europe.vw':
+        if os.path.lexists(CLAW_POLICY / 'device-v2') or os.path.lexists('/overlay/obdclaw/claw-history'):
+            bind_device_route(sid, expected['packageId'])
+            if not authorized():
+                raise Denied('stale-session')
+        elif contract and contract['packageId'] == 'obdclaw.europe.vw':
             scope = contract['packageId'] + ('.menu.v1' if menu_only else '.full.v1')
             bind_vw_entry(sid, contract, dict(expected, deviceId=device, phoneFingerprint=fingerprint,
                           bundleManifestSha256=manifest_sha, vehicleSoSha256=so_sha, scope=scope))
@@ -756,6 +853,9 @@ def main(args):
         raise Denied("v2-control-unavailable")
     os.umask(0o077)
     action = args[0]
+    if args == ['serve-claw-heads']:
+        serve_claw_heads(sys.stdin.buffer, sys.stdout.buffer)
+        return 0
     if args == ['serve-vw-issuer']:
         serve_vw_issuer(sys.stdin.buffer, sys.stdout.buffer)
         return 0
@@ -802,4 +902,5 @@ if __name__ == "__main__":
     except (OSError, ValueError):
         reply(ok=False, error="v2-control-unavailable")
     sys.exit(1 if sys.argv[1:2] in (["ready"], ["ready-full"], ['check-candidate'],
-                                    ['stage-vw-dat'], ['discard-vw-dat'], ['serve-vw-issuer']) else 0)
+                                    ['stage-vw-dat'], ['discard-vw-dat'], ['serve-vw-issuer'],
+                                    ['serve-claw-heads']) else 0)
