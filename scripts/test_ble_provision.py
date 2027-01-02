@@ -34,6 +34,22 @@ except ImportError as error:
 
 
 class ProfileTests(unittest.TestCase):
+    def test_reuse_requires_matching_ssid_key_and_security(self):
+        saved = {'ssid': 'phone', 'key': 'fixture-password', 'encryption': 'psk2'}
+
+        def command(args, data=None):
+            if args[:3] == ['uci', '-q', 'get']:
+                return (previous.get(args[-1].split('.')[-1], 'wifi-iface') + '\n').encode()
+            return b''
+
+        for change in ({}, {'ssid': 'other'}, {'key': 'other-password'}, {'encryption': 'sae'}):
+            previous = {**saved, **change}
+            with self.subTest(field=list(change)), tempfile.TemporaryDirectory() as directory:
+                with sta.Profiles(directory, command) as profiles:
+                    unchanged = profiles.begin('a' * 32, saved['ssid'], saved['key'])
+                    self.assertEqual(unchanged, not change)
+                    self.assertTrue(profiles.pending.exists())
+
     def test_transaction_and_unrelated_settings(self):
         calls = []
         def command(args, data=None):

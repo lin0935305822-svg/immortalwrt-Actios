@@ -97,6 +97,7 @@ class Profiles:
         except Exception:
             self.rollback(transaction)
             raise
+        return previous == {'ssid': ssid, 'key': key, 'encryption': 'psk2'}
 
     def commit(self, transaction):
         self.journal(transaction)
@@ -148,7 +149,8 @@ def main(args):
             profiles.rollback(args[1])
         elif len(args) == 3 and args[0] == '--begin':
             key = sys.stdin.buffer.read(66).decode('utf-8').removesuffix('\n')
-            profiles.begin(args[1], args[2], key)
+            if profiles.begin(args[1], args[2], key):
+                print('profile-unchanged')
         elif len(args) == 1:
             # Preserve the local tool's original immediate-apply entry point.
             key = sys.stdin.buffer.read(66).decode('utf-8').removesuffix('\n')

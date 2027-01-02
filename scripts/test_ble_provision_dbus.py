@@ -14,6 +14,38 @@ spec=importlib.util.spec_from_loader(loader.name,loader);module=importlib.util.m
 network_status = module.network
 
 class StateTests(unittest.IsolatedAsyncioTestCase):
+    async def test_existing_link_requires_unchanged_profile_and_confirmation(self):
+        async def command(args, data=None):
+            if '--begin' in args:
+                return reply
+            if args[0] == 'ubus':
+                return json.dumps({'up': True, 'uptime': 1347, 'l3_device': 'wlan0',
+                                   'ipv4-address': [{'address': '192.168.66.2'}]}).encode()
+            if args[0] == 'iw':
+                return b'\tSSID: phone\n'
+            actions.append(args[1])
+            return b''
+
+        async def stop_waiting(delay):
+            raise TimeoutError('no-new-association')
+
+        for reply, target, expected in [(b'', 'phone', '--rollback'),
+                                        (b'profile-unchanged\n', 'other', '--rollback'),
+                                        (b'profile-unchanged\n', 'phone', '--commit')]:
+            actions = []
+            app = self.app()
+            app.transaction = '44' * 16
+            with self.subTest(reply=reply, target=target), patch.object(module, 'command', command), \
+                    patch.object(module, 'network', network_status), patch.object(module.asyncio, 'sleep', stop_waiting):
+                task = asyncio.create_task(app.provision(target, 'fixture-password'))
+                if expected == '--commit':
+                    await asyncio.wait({task}, timeout=0.05)
+                    self.assertEqual(app.status['state'], 'VERIFYING')
+                    self.assertFalse(actions)
+                    app.confirmation.set()
+                await asyncio.wait_for(task, 1)
+                self.assertEqual(actions, [expected])
+
     async def test_network_matches_escaped_utf8_ssid_and_spaces(self):
         async def command(args, data=None):
             if args[0] == 'ubus':

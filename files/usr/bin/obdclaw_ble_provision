@@ -311,9 +311,13 @@ class Application:
             self.publish('PROVISIONING')
             # Only this helper mutates UCI. Key never appears in argv or errors.
             applying_since = time.monotonic()
-            await command([SETTER, '--begin', transaction, ssid], key.encode('utf-8') + b'\n')
+            result = await command([SETTER, '--begin', transaction, ssid], key.encode('utf-8') + b'\n')
             key = None
             begun = True
+            # netifd can keep the existing association on an identical reload.
+            # All other replies require a fresh link, including older writers.
+            if result == b'profile-unchanged\n':
+                applying_since = None
             deadline = time.monotonic() + 90
             while time.monotonic() < deadline:
                 address = await network(ssid, applying_since)
